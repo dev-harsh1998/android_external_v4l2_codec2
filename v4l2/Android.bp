@@ -55,3 +55,11 @@ cc_library {
       "-Wthread-safety",
     ],
 }
+
+cc_test_host {
+    name: "v4l2_codec2_decoder_buffer_test",
+    srcs: ["tests/DecoderBufferUtilsTest.cpp"],
+    target: {
+        darwin: { enabled: false },
+    },
+}

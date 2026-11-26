@@ -42,6 +42,8 @@ struct dma_heap_allocation_data {
 #include <v4l2_codec2/common/HEVCNalParser.h>
 #include <v4l2_codec2/plugin_store/DmabufHelpers.h>
 
+#include "DecoderBufferUtils.h"
+
 namespace android {
 namespace {
 
@@ -211,7 +213,11 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    mInitialSize = initialSize;
+    // ui::Size() is (-1, -1). Keep a valid stream hint, otherwise request the
+    // driver's default instead of converting a negative dimension to UINT_MAX.
+    mInitialSize = decoder::validDimensions(initialSize.width, initialSize.height)
+                           ? initialSize
+                           : ui::Size(0, 0);
     mMinNumOutputBuffers = minNumOutputBuffers;
     mGetPoolCb = std::move(getPoolCb);
     mOutputCb = std::move(outputCb);
@@ -373,7 +379,7 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
         }
 
         mDevice->getSupportedResolution(pixfmt, &minResolution, &maxResolution);
-        if (minResolution.isEmpty()) {
+        if (!decoder::validDimensions(minResolution.width, minResolution.height)) {
             minResolution.set(128, 128);
         }
 
@@ -1161,6 +1167,10 @@ std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {
     format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     if (mDevice->ioctl(VIDIOC_G_FMT, &format) != 0) {
         ALOGE("ioctl() failed: VIDIOC_G_FMT");
+        return std::nullopt;
+    }
+    if (!decoder::validDimensions(format.fmt.pix_mp.width, format.fmt.pix_mp.height)) {
+        ALOGE("Invalid CAPTURE dimensions %ux%u", format.fmt.pix_mp.width, format.fmt.pix_mp.height);
         return std::nullopt;
     }
 
