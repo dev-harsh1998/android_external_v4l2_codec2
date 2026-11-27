@@ -285,6 +285,7 @@ void DecodeComponent::releaseTask() {
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
     mWeakThisFactory.InvalidateWeakPtrs();
+    mWorkCallbacks.InvalidateWeakPtrs();
     mDecoder = nullptr;
 }
 
@@ -421,7 +422,8 @@ void DecodeComponent::pumpPendingWorks() {
         }
 
         if (isEOSWork) {
-            mDecoder->drain(::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis));
+            mDecoder->drain(
+                    ::base::BindOnce(&DecodeComponent::onDrainDone, mWorkCallbacks.GetWeakPtr()));
             mIsDraining = true;
         }
 
@@ -549,8 +551,8 @@ void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
         reportError(C2_CORRUPTED);
         return;
     }
-    mDecoder->decode(std::move(buffer),
-                     ::base::BindOnce(&DecodeComponent::onDecodeDone, mWeakThis, bitstreamId));
+    mDecoder->decode(std::move(buffer), ::base::BindOnce(&DecodeComponent::onDecodeDone,
+                                                        mWorkCallbacks.GetWeakPtr(), bitstreamId));
 }
 
 void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status) {
@@ -565,12 +567,8 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
 
     switch (status) {
     case VideoDecoder::DecodeStatus::kAborted:
-        work->input.buffers.front().reset();
-        work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(
-                work->worklets.front()->output.flags & C2FrameData::FLAG_DROP_FRAME);
-        mOutputBitstreamIds.push(bitstreamId);
-
-        pumpReportWork();
+        // flushTask returns these works once, after STREAMOFF. Do not report
+        // success for a partially completed work or release its input early.
         return;
 
     case VideoDecoder::DecodeStatus::kError:
@@ -733,6 +731,9 @@ bool DecodeComponent::reportEOSWork() {
                   kv.second->input.ordinal.timestamp.peekull());
         }
         reportAbandonedWorks();
+    } else {
+        // An EOS work carrying a final picture also queued its ID for display.
+        mOutputBitstreamIds = {};
     }
 
     return reportWork(std::move(eosWork));
@@ -793,6 +794,10 @@ void DecodeComponent::reportAbandonedWorks() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
+    // A CSD or idle drain completion can already be posted behind flushTask.
+    // It must never complete a new work reusing the same bitstream ID.
+    mWorkCallbacks.InvalidateWeakPtrs();
+    mOutputBitstreamIds = {};
     std::list<std::unique_ptr<C2Work>> abandonedWorks;
     while (!mPendingWorks.empty()) {
         abandonedWorks.emplace_back(std::move(mPendingWorks.front()));
@@ -862,7 +867,8 @@ void DecodeComponent::drainTask() {
 
     if (!mWorksAtDecoder.empty()) {
         ALOGV("Drain the pending works at the decoder.");
-        mDecoder->drain(::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis));
+        mDecoder->drain(
+                ::base::BindOnce(&DecodeComponent::onDrainDone, mWorkCallbacks.GetWeakPtr()));
         mIsDraining = true;
     }
 }

@@ -151,6 +151,10 @@ protected:
 
     ::base::WeakPtrFactory<DecodeComponent> mWeakThisFactory{this};
     ::base::WeakPtr<DecodeComponent> mWeakThis;
+
+    // Posted decode/drain completions expire with their work. Incoming queue
+    // tasks and the component itself must survive a flush.
+    ::base::WeakPtrFactory<DecodeComponent> mWorkCallbacks{this};
 };
 
 }  // namespace android

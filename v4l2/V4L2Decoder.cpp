@@ -767,6 +767,14 @@ void V4L2Decoder::flush() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    // A saturated OUTPUT queue or pending source change may leave decode
+    // and drain requests waiting outside V4L2. STREAMOFF cannot cancel them.
+    while (!mDecodeRequests.empty()) {
+        auto cb = std::move(mDecodeRequests.front().decodeCb);
+        mDecodeRequests.pop();
+        std::move(cb).Run(VideoDecoder::DecodeStatus::kAborted);
+    }
+
     if (mState == State::Idle) {
         ALOGV("Nothing need to flush, ignore.");
         return;
