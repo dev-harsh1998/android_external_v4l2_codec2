@@ -31,11 +31,11 @@ using android::hardware::media::bufferpool::BufferPoolData;
 namespace android {
 
 // static
-std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool& blockPool,
+std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2Allocator::id_t allocatorId,
                                                                     const C2Block2D& block) {
-    ALOGV("%s() blockPool.getAllocatorId() = %u", __func__, blockPool.getAllocatorId());
+    ALOGV("%s() allocatorId = %u", __func__, allocatorId);
 
-    switch (blockPool.getAllocatorId()) {
+    switch (allocatorId) {
     case V4L2AllocatorId::SECURE_GRAPHIC:
         FALLTHROUGH;
     case C2PlatformAllocatorStore::BUFFERQUEUE: {
@@ -114,7 +114,7 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
     }
     }
 
-    ALOGE("%s(): unknown allocator ID: %u", __func__, blockPool.getAllocatorId());
+    ALOGE("%s(): unknown allocator ID: %u", __func__, allocatorId);
     return std::nullopt;
 }
 
@@ -190,18 +190,6 @@ void VideoFramePool::destroyTask() {
     mFetchWeakThisFactory.InvalidateWeakPtrs();
 }
 
-bool VideoFramePool::shouldDropBuffer(uint32_t bufferId) {
-    if (mBuffers.size() < mMaxBufferCount) {
-        return false;
-    }
-
-    if (mBuffers.find(bufferId) != mBuffers.end()) {
-        return false;
-    }
-
-    return true;
-}
-
 bool VideoFramePool::getVideoFrame(GetVideoFrameCB cb) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mClientTaskRunner->RunsTasksInCurrentSequence());
@@ -214,17 +202,6 @@ bool VideoFramePool::getVideoFrame(GetVideoFrameCB cb) {
     mFetchTaskRunner->PostTask(
             FROM_HERE, ::base::BindOnce(&VideoFramePool::getVideoFrameTask, mFetchWeakThis));
     return true;
-}
-
-// static
-void VideoFramePool::getVideoFrameTaskThunk(
-        scoped_refptr<::base::SequencedTaskRunner> taskRunner,
-        std::optional<::base::WeakPtr<VideoFramePool>> weakPool) {
-    ALOGV("%s()", __func__);
-    ALOG_ASSERT(weakPool);
-
-    taskRunner->PostTask(FROM_HERE,
-                         ::base::BindOnce(&VideoFramePool::getVideoFrameTask, *weakPool));
 }
 
 void VideoFramePool::getVideoFrameTask() {
@@ -271,19 +248,22 @@ void VideoFramePool::getVideoFrameTask() {
                                             &block);
     }
 
+    // BASIC_GRAPHIC allocates on demand, and setOutputSurface() can replace every
+    // ID in a surface pool. V4L2Decoder binds new IDs only to free CAPTURE slots.
+    const auto allocatorId = mBlockPool->getAllocatorId();
+    const bool trackBufferIds = mBlockPool->getLocalId() != C2BlockPool::BASIC_GRAPHIC &&
+                                allocatorId != C2PlatformAllocatorStore::BUFFERQUEUE &&
+                                allocatorId != C2PlatformAllocatorStore::IGBA &&
+                                allocatorId != V4L2AllocatorId::SECURE_GRAPHIC;
     std::optional<uint32_t> bufferId;
-    const bool isBasicGraphic = (mBlockPool->getLocalId() == C2BlockPool::BASIC_GRAPHIC);
     if (err == C2_OK) {
-        bufferId = getBufferIdFromGraphicBlock(*mBlockPool, *block);
+        bufferId = getBufferIdFromGraphicBlock(allocatorId, *block);
 
         if (bufferId) {
             ALOGV("%s(): Got buffer with id = %u", __func__, *bufferId);
 
-            // BASIC_GRAPHIC allocates a fresh dmabuf per fetch rather than
-            // recycling a fixed pool; dropping unknown IDs would stall after
-            // mNumBuffers frames.
-            if (!isBasicGraphic && shouldDropBuffer(*bufferId)) {
-                // We drop buffer, since we got more then needed.
+            if (trackBufferIds && mBuffers.size() >= mMaxBufferCount &&
+                mBuffers.find(*bufferId) == mBuffers.end()) {
                 ALOGV("%s(): Dropping allocated buffer with id = %u", __func__, *bufferId);
                 bufferId = std::nullopt;
                 block.reset();
@@ -321,7 +301,7 @@ void VideoFramePool::getVideoFrameTask() {
         // Only pass the frame + id pair if both have successfully been obtained.
         // Otherwise exit the loop so a nullopt is passed to the client.
         frameWithBlockId = std::make_pair(std::move(frame), *bufferId);
-        if (!isBasicGraphic) {
+        if (trackBufferIds) {
             mBuffers.insert(*bufferId);
         }
     } else {

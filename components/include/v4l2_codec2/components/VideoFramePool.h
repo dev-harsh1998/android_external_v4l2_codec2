@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <set>
 
 #include <C2Buffer.h>
 #include <base/callback.h>
@@ -44,7 +45,7 @@ public:
 
 private:
     // |blockPool| is the C2BlockPool that we fetch graphic blocks from.
-    // |maxBufferCount| maximum number of buffer that should should provide to client
+    // |maxBufferCount| limits the number of distinct IDs accepted from a fixed pool.
     // |size| is the resolution size of the required graphic blocks.
     // |pixelFormat| is the pixel format of the required graphic blocks.
     // |isSecure| indicates the video stream is encrypted or not.
@@ -55,23 +56,16 @@ private:
     bool initialize();
     void destroyTask();
 
-    static void getVideoFrameTaskThunk(scoped_refptr<::base::SequencedTaskRunner> taskRunner,
-                                       std::optional<::base::WeakPtr<VideoFramePool>> weakPool);
     void getVideoFrameTask();
     void onVideoFrameReady(std::optional<FrameWithBlockId> frameWithBlockId);
 
-    // Returns true if a buffer shall not be handed to client.
-    bool shouldDropBuffer(uint32_t bufferId);
-
-    static std::optional<uint32_t> getBufferIdFromGraphicBlock(C2BlockPool& blockPool,
+    static std::optional<uint32_t> getBufferIdFromGraphicBlock(C2Allocator::id_t allocatorId,
                                                                const C2Block2D& block);
 
     std::shared_ptr<C2BlockPool> mBlockPool;
 
-    // Holds the number of maximum amount of buffers that VideoFramePool
-    // should provide to client.
-    size_t mMaxBufferCount;
-    // Contains known buffer ids that are valid for the pool.
+    // Only fixed pools retain buffer IDs, up to the CAPTURE slot count.
+    const size_t mMaxBufferCount;
     std::set<uint32_t> mBuffers;
 
     const ui::Size mSize;
