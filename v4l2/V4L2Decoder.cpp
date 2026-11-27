@@ -408,6 +408,10 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     }
     *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
 
+    // SOURCE_CHANGE describes the new picture before CAPTURE S_FMT can reset
+    // the compose rectangle. Never carry a crop across source-change events.
+    const auto& original = format->fmt.pix_mp;
+    auto before = getVisibleRect();
     if (mOutputQueue->isStreaming()) {
         mOutputQueue->streamoff();
     }
@@ -440,7 +444,32 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
         bufferHeight = (pix.plane_fmt[0].sizeimage + rowBytes - 1) / rowBytes;
     }
     mCodedSize.set(strideBytes / bytesPerPixel, bufferHeight);
-    mVisibleRect = getVisibleRect(ui::Size(pix.width, pix.height));
+
+    if (original.width != pix.width || original.height != pix.height ||
+        original.pixelformat != pix.pixelformat) {
+        before.reset();
+    }
+    const auto after = getVisibleRect();
+    if (before && after) {
+        ALOGI("CAPTURE compose before/after S_FMT: (%d,%d) %ux%u -> (%d,%d) %ux%u",
+              before->left, before->top, before->width, before->height, after->left, after->top,
+              after->width, after->height);
+    }
+    uint32_t sourceWidth = 0, sourceHeight = 0;
+    if (before && after && after->left == 0 && after->top == 0 &&
+        (after->width != pix.width || after->height != pix.height) &&
+        (after->width != before->width || after->height != before->height)) {
+        // Confirm a reset to the current bitstream dimensions, e.g. 368
+        // coded lines in a 384-line allocation. A configured hint can be stale.
+        const auto source = mInputQueue->getFormat().first;
+        if (source) {
+            sourceWidth = source->fmt.pix_mp.width;
+            sourceHeight = source->fmt.pix_mp.height;
+        }
+    }
+    const auto crop = decoder::selectCrop(pix.width, pix.height, before, after, sourceWidth,
+                                          sourceHeight);
+    mVisibleRect = Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height);
 
     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
@@ -1174,46 +1203,23 @@ std::optional<struct v4l2_format> V4L2Decoder::getFormatInfo() {
     return format;
 }
 
-Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
+std::optional<v4l2_rect> V4L2Decoder::getVisibleRect() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    struct v4l2_rect* visible_rect = nullptr;
-    struct v4l2_selection selection_arg;
-    memset(&selection_arg, 0, sizeof(selection_arg));
-    selection_arg.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    selection_arg.target = V4L2_SEL_TGT_COMPOSE;
-
-    if (mDevice->ioctl(VIDIOC_G_SELECTION, &selection_arg) == 0) {
-        ALOGV("VIDIOC_G_SELECTION is supported");
-        visible_rect = &selection_arg.r;
-    } else {
-        ALOGV("Fallback to VIDIOC_G_CROP");
-        struct v4l2_crop crop_arg;
-        memset(&crop_arg, 0, sizeof(crop_arg));
-        crop_arg.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-
-        if (mDevice->ioctl(VIDIOC_G_CROP, &crop_arg) != 0) {
-            ALOGW("ioctl() VIDIOC_G_CROP failed");
-            return Rect(codedSize.width, codedSize.height);
-        }
-        visible_rect = &crop_arg.c;
+    v4l2_selection selection = {};
+    selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    selection.target = V4L2_SEL_TGT_COMPOSE;
+    if (mDevice->ioctl(VIDIOC_G_SELECTION, &selection) == 0) {
+        return selection.r;
     }
-
-    Rect rect(visible_rect->left, visible_rect->top, visible_rect->left + visible_rect->width,
-              visible_rect->top + visible_rect->height);
-    ALOGV("visible rectangle is %s", toString(rect).c_str());
-    if (!contains(Rect(codedSize.width, codedSize.height), rect)) {
-        ALOGW("visible rectangle %s is not inside coded size %s", toString(rect).c_str(),
-              toString(codedSize).c_str());
-        return Rect(codedSize.width, codedSize.height);
+    v4l2_crop crop = {};
+    crop.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    if (mDevice->ioctl(VIDIOC_G_CROP, &crop) == 0) {
+        return crop.c;
     }
-    if (rect.isEmpty()) {
-        ALOGW("visible size is empty");
-        return Rect(codedSize.width, codedSize.height);
-    }
-
-    return rect;
+    ALOGW("Cannot query CAPTURE compose rectangle");
+    return std::nullopt;
 }
 
 bool V4L2Decoder::sendV4L2DecoderCmd(bool start) {

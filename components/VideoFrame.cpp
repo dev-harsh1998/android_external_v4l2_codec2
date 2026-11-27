@@ -51,7 +51,8 @@ int32_t VideoFrame::getBitstreamId() const {
 }
 
 C2ConstGraphicBlock VideoFrame::getGraphicBlock() {
-    return mGraphicBlock->share(C2Rect(mVisibleRect.width(), mVisibleRect.height()), C2Fence());
+    const C2Rect crop(mVisibleRect.width(), mVisibleRect.height());
+    return mGraphicBlock->share(crop.at(mVisibleRect.left, mVisibleRect.top), C2Fence());
 }
 
 }  // namespace android

@@ -100,7 +100,7 @@ private:
 
     std::optional<size_t> getNumOutputBuffers();
     std::optional<struct v4l2_format> getFormatInfo();
-    Rect getVisibleRect(const ui::Size& codedSize);
+    std::optional<v4l2_rect> getVisibleRect();
     bool sendV4L2DecoderCmd(bool start);
     bool tryV4L2DecoderCmd(bool start);
 

@@ -37,4 +37,48 @@ TEST(DecoderBufferUtils, DistinguishValidClientSubrangeFromPlaneOverflow) {
     EXPECT_FALSE(rangeFits(kPlane, kCapacity, kCapacity));
 }
 
+TEST(DecoderBufferUtils, RecoverPictureWhenCaptureFormatResetsCrop) {
+    const v4l2_rect picture = {0, 0, 1920, 1080};
+    const v4l2_rect storage = {0, 0, 1920, 1088};
+    EXPECT_EQ(1080u, selectCrop(1920, 1088, picture, storage, 0, 0).height);
+    EXPECT_EQ(1088u, selectCrop(1920, 1088, storage, storage, 0, 0).height);
+    EXPECT_EQ(1088u, selectCrop(1920, 1088, std::nullopt, storage, 0, 0).height);
+    EXPECT_EQ(1080u, selectCrop(1920, 1088, picture, std::nullopt, 0, 0).height);
+}
+
+TEST(DecoderBufferUtils, RequireEvidenceOfResetInsidePaddedStorage) {
+    const v4l2_rect picture = {0, 0, 640, 360};
+    const v4l2_rect coded = {0, 0, 640, 368};
+    EXPECT_EQ(360u, selectCrop(640, 384, picture, coded, 640, 368).height);
+    EXPECT_EQ(368u, selectCrop(640, 384, picture, coded, 0, 0).height);
+    EXPECT_EQ(368u, selectCrop(640, 384, picture, coded, 640, 384).height);
+    EXPECT_EQ(360u, selectCrop(640, 384, coded, picture, 640, 368).height);
+}
+
+TEST(DecoderBufferUtils, PreferSpecificPostFormatCropAndKeepOrigin) {
+    const v4l2_rect picture = {8, 4, 1904, 1080};
+    const v4l2_rect full = {0, 0, 1920, 1088};
+    const auto chosen = selectCrop(1920, 1088, picture, full, 0, 0);
+    EXPECT_EQ(8, chosen.left);
+    EXPECT_EQ(4, chosen.top);
+    EXPECT_EQ(1904u, chosen.width);
+    EXPECT_EQ(1080u, chosen.height);
+    EXPECT_EQ(8, selectCrop(1920, 1088, full, picture, 1904, 1080).left);
+    const v4l2_rect uhd = {0, 0, 3840, 2160};
+    EXPECT_EQ(2160u, selectCrop(3840, 2176, full, uhd, 0, 0).height);
+}
+
+TEST(DecoderBufferUtils, IgnoreBadSelectionsAndUseNegotiatedFallback) {
+    for (const v4l2_rect crop : {v4l2_rect{-1, 0, 640, 360}, {0, -2, 640, 360},
+                                 {0, 0, 0, 360}, {0, 0, 640, 0}, {2, 0, 640, 360},
+                                 {0, 0, UINT32_MAX, 360}, {0, INT32_MAX, 640, UINT32_MAX}}) {
+        EXPECT_FALSE(cropFits(crop, 640, 384));
+        const auto chosen = selectCrop(640, 384, crop, crop, 0, 0);
+        EXPECT_EQ(0, chosen.left);
+        EXPECT_EQ(0, chosen.top);
+        EXPECT_EQ(640u, chosen.width);
+        EXPECT_EQ(384u, chosen.height);
+    }
+}
+
 }  // namespace android::decoder
