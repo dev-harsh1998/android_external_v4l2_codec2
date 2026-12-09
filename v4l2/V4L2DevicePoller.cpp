@@ -56,8 +56,10 @@ bool V4L2DevicePoller::startPolling(EventCallback eventCallback,
 
     ALOGV("Polling thread started");
 
-    schedulePoll();
-
+    /* Do not arm buffer polling here. With zero OUTPUT buffers queued and
+     * CAPTURE deferred, polling POLLIN|POLLOUT makes v4l2_m2m_poll_for_data()
+     * return EPOLLERR immediately; the poller would spin. The first QBUF
+     * calls schedulePoll(). */
     return true;
 }
 
@@ -100,7 +102,8 @@ void V4L2DevicePoller::schedulePoll() {
     // A call to DevicePollTask() will be posted when we actually start polling.
     if (!isPolling()) return;
 
-    if (!mPollBuffers.exchange(true)) {
+    bool already_pending = mPollBuffers.exchange(true);
+    if (!already_pending) {
         // Call mDevice->setDevicePollInterrupt only if pollBuffers is not
         // already pending.
         ALOGV("Scheduling poll");
@@ -123,19 +126,22 @@ void V4L2DevicePoller::devicePollTask() {
 
         bool event_pending = false;
         bool buffers_pending = false;
+        bool poll_error = false;
 
         ALOGV("Polling device.");
         bool poll_buffers = mPollBuffers.exchange(false);
-        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending)) {
+        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending, &poll_error)) {
             ALOGE("An error occurred while polling, calling error callback");
             mClientTaskTunner->PostTask(FROM_HERE, mErrorCallback);
             return;
         }
-
-        if (poll_buffers && !buffers_pending) {
+        if (poll_buffers && !buffers_pending && !poll_error) {
             // If buffer polling was requested but the buffers are not pending,
             // then set to poll buffers again in the next iteration.
             mPollBuffers.exchange(true);
+        } else if (poll_error) {
+            // Leave mPollBuffers false: the next QBUF schedulePoll() wakes
+            // the thread with a fresh buffer-poll request.
         }
 
         if (!mDevice->clearDevicePollInterrupt()) {

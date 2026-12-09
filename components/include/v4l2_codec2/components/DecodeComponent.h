@@ -67,7 +67,8 @@ protected:
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
     void processWork(const int32_t bitstreamId, const C2Work* work);
-    void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
+    void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock,
+                           bool codecConfig);
 
     // Get the buffer pool.
     std::unique_ptr<VideoFramePool> getVideoFramePool(const ui::Size& size,

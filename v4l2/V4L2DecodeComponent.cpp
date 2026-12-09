@@ -99,7 +99,8 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
 
     // ::base::Unretained(this) is safe here because |mDecoder| is always destroyed before
     // |mDecoderThread| is stopped, so |*this| is always valid during |mDecoder|'s lifetime.
-    mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, minNumOutputBuffers,
+    mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, mIntfImpl->getSize(),
+                                   minNumOutputBuffers,
                                    ::base::BindRepeating(&V4L2DecodeComponent::getVideoFramePool,
                                                          ::base::Unretained(this)),
                                    ::base::BindRepeating(&V4L2DecodeComponent::onOutputFrameReady,

@@ -124,7 +124,6 @@ public:
     size_t getPlaneBytesUsed(const size_t plane) const;
     // Set the data offset for |plane|, in bytes.
     void setPlaneDataOffset(const size_t plane, const size_t dataOffset);
-
     // Return the V4L2 buffer ID of the underlying buffer.
     size_t bufferId() const;
 
@@ -434,7 +433,8 @@ public:
     // - |pollBuffers| is true and |pollDevice| is true and there is new data to
     //   be read from the device; in this case |*buffersPending| will be set to true.
     // Returns false on error, true otherwise. This method should be called from a separate thread.
-    bool poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending);
+    bool poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending,
+              bool* pollError);
 
     // These methods are used to interrupt the thread sleeping on poll() and force it to return
     // regardless of device state, which is usually when the client is no longer interested in what

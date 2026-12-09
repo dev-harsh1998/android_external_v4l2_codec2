@@ -33,6 +33,7 @@ public:
     static uint32_t getOutputDelay(VideoCodec codec);
 
     size_t getInputBufferSize() const;
+    ui::Size getSize() const { return ui::Size(mSize->width, mSize->height); }
     c2_status_t queryColorAspects(
             std::shared_ptr<C2StreamColorAspectsInfo::output>* targetColorAspects);
 

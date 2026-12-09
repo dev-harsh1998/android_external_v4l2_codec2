@@ -186,9 +186,9 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
     }
 
     // (b/157113946): Prevent malicious dynamic resolution change exhausts system memory.
-    constexpr int kMaximumSupportedArea = 4096 * 4096;
+    constexpr int kMaximumSupportedArea = 8192 * 4352;
     if (getArea(size).value_or(INT_MAX) > kMaximumSupportedArea) {
-        ALOGE("The output size (%dx%d) is larger than supported size (4096x4096)", size.width,
+        ALOGE("The output size (%dx%d) is larger than supported size (8192x4352)", size.width,
               size.height);
         reportError(C2_BAD_VALUE);
         return nullptr;
@@ -449,7 +449,7 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         }
     }
 
-    processWorkBuffer(bitstreamId, linearBlock);
+    processWorkBuffer(bitstreamId, linearBlock, true);
 }
 
 void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work) {
@@ -457,13 +457,14 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
-    processWorkBuffer(bitstreamId, linearBlock);
+    processWorkBuffer(bitstreamId, linearBlock, false);
 }
 
 void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
-                                        const C2ConstLinearBlock& linearBlock) {
+                                        const C2ConstLinearBlock& linearBlock,
+                                        bool codecConfig) {
     std::unique_ptr<ConstBitstreamBuffer> buffer = std::make_unique<ConstBitstreamBuffer>(
-            bitstreamId, linearBlock, linearBlock.offset(), linearBlock.size());
+            bitstreamId, linearBlock, linearBlock.offset(), linearBlock.size(), codecConfig);
     if (!buffer) {
         reportError(C2_CORRUPTED);
         return;

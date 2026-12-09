@@ -8,10 +8,29 @@
 
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <linux/dma-buf.h>
 
 #include <algorithm>
 #include <vector>
+
+#ifndef DMA_HEAP_IOC_MAGIC
+#define DMA_HEAP_IOC_MAGIC 'H'
+struct dma_heap_allocation_data {
+    uint64_t len;
+    uint32_t fd;
+    uint32_t fd_flags;
+    uint64_t heap_flags;
+};
+#define DMA_HEAP_IOCTL_ALLOC _IOWR(DMA_HEAP_IOC_MAGIC, 0x0, struct dma_heap_allocation_data)
+#endif
 
 #include <base/bind.h>
 #include <base/files/scoped_file.h>
@@ -30,6 +49,76 @@ namespace {
 
 // Extra buffers for transmitting in the whole video pipeline.
 constexpr size_t kNumExtraOutputBuffers = 4;
+
+// The C2 input block is written through the CPU cache before it is queued.
+// Clean it for the device; otherwise the firmware can read stale bitstream
+// data and never emit the initial sequence-change event.
+int syncDmaBufForDevice(int fd) {
+    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
+    int ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+
+    if (ret < 0) {
+        ALOGW("Failed to sync input dma-buf fd %d: %s", fd, strerror(errno));
+    }
+    return ret;
+}
+
+bool hasInbandParameterSet(const uint8_t* data, size_t len, std::optional<VideoCodec> codec) {
+    if (!data || len < 4 || !codec) return false;
+    const size_t scanLen = std::min(len, static_cast<size_t>(512));
+    for (size_t i = 0; i + 3 < scanLen; ++i) {
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            const uint8_t hdr = data[i + 3];
+            if (*codec == VideoCodec::H264) {
+                if ((hdr & 0x1f) == 7) return true;  // H.264 SPS
+            } else if (*codec == VideoCodec::HEVC) {
+                const uint8_t nalType = (hdr >> 1) & 0x3f;
+                if (nalType == 32 || nalType == 33) return true;  // HEVC VPS/SPS
+            }
+        }
+    }
+    return false;
+}
+
+int allocCsdStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* frameData,
+                          size_t frameSize, size_t minAllocSize) {
+    const size_t totalSize = csd.size() + frameSize;
+    const size_t allocLen = (std::max(totalSize, minAllocSize) + 4095u) & ~static_cast<size_t>(4095u);
+
+    int heapFd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (heapFd < 0) {
+        heapFd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
+    }
+    if (heapFd < 0) {
+        ALOGE("Failed to open dma_heap for CSD staging: %s", strerror(errno));
+        return -1;
+    }
+
+    struct dma_heap_allocation_data alloc = {};
+    alloc.len = allocLen;
+    alloc.fd_flags = O_RDWR | O_CLOEXEC;
+    if (ioctl(heapFd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) {
+        ALOGE("DMA_HEAP_IOCTL_ALLOC(%zu) failed: %s", allocLen, strerror(errno));
+        close(heapFd);
+        return -1;
+    }
+    close(heapFd);
+
+    int dmabufFd = static_cast<int>(alloc.fd);
+    void* map = mmap(nullptr, allocLen, PROT_READ | PROT_WRITE, MAP_SHARED, dmabufFd, 0);
+    if (map == MAP_FAILED) {
+        ALOGE("mmap CSD staging dmabuf failed: %s", strerror(errno));
+        close(dmabufFd);
+        return -1;
+    }
+
+    uint8_t* dst = static_cast<uint8_t*>(map);
+    memcpy(dst, csd.data(), csd.size());
+    memcpy(dst + csd.size(), frameData, frameSize);
+    munmap(map, allocLen);
+    syncDmaBufForDevice(dmabufFd);
+    return dmabufFd;
+}
 
 bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
     C2ReadView view = input.map().get();
@@ -69,12 +158,13 @@ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec
 // static
 std::unique_ptr<VideoDecoder> V4L2Decoder::Create(
         uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
-        const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb,
+        const ui::Size& initialSize, const size_t minNumOutputBuffers, GetPoolCB getPoolCb,
+        OutputCB outputCb, ErrorCB errorCb,
         scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure) {
     std::unique_ptr<V4L2Decoder> decoder =
             ::base::WrapUnique<V4L2Decoder>(new V4L2Decoder(debugStreamId, taskRunner));
-    if (!decoder->start(codec, inputBufferSize, minNumOutputBuffers, std::move(getPoolCb),
-                        std::move(outputCb), std::move(errorCb), isSecure)) {
+    if (!decoder->start(codec, inputBufferSize, initialSize, minNumOutputBuffers,
+                        std::move(getPoolCb), std::move(outputCb), std::move(errorCb), isSecure)) {
         return nullptr;
     }
     return decoder;
@@ -93,20 +183,33 @@ V4L2Decoder::~V4L2Decoder() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     mWeakThisFactory.InvalidateWeakPtrs();
-
-    // Streamoff input and output queue.
-    if (mOutputQueue) {
-        mOutputQueue->streamoff();
-        mOutputQueue->deallocateBuffers();
-        mOutputQueue = nullptr;
+    // Stop polling before STREAMOFF, but keep the frame pool alive until the
+    // queues have stopped: freeing IGBA buffers while the client still owns
+    // them crashes the client bufferpool during teardown.
+    if (mDevice) {
+        mDevice->stopPolling();
     }
+    mPendingCsd.clear();
+
+    // Streamoff OUTPUT first so Iris1 issues HFI_FLUSH_ALL before CAPTURE
+    // triggers SESSION_STOP + RELEASE_RESOURCES + SESSION_END.
     if (mInputQueue) {
         mInputQueue->streamoff();
         mInputQueue->deallocateBuffers();
         mInputQueue = nullptr;
     }
+    if (mOutputQueue) {
+        mOutputQueue->streamoff();
+        // The VPU may still be writing in-flight capture buffers until
+        // STREAMOFF completes; return frame handles only after that.
+        mFrameAtDevice.clear();
+        mOutputQueue->deallocateBuffers();
+        mOutputQueue = nullptr;
+    } else {
+        mFrameAtDevice.clear();
+    }
+    mVideoFramePool.reset();
     if (mDevice) {
-        mDevice->stopPolling();
         mDevice = nullptr;
     }
     if (mInitialEosBuffer) {
@@ -115,13 +218,14 @@ V4L2Decoder::~V4L2Decoder() {
 }
 
 bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
-                        const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-                        ErrorCB errorCb, bool isSecure) {
+                        const ui::Size& initialSize, const size_t minNumOutputBuffers,
+                        GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb, bool isSecure) {
     ATRACE_CALL();
     ALOGV("%s(codec=%s, inputBufferSize=%zu, minNumOutputBuffers=%zu)", __func__,
           VideoCodecToString(codec), inputBufferSize, minNumOutputBuffers);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
+    mInitialSize = initialSize;
     mMinNumOutputBuffers = minNumOutputBuffers;
     mGetPoolCb = std::move(getPoolCb);
     mOutputCb = std::move(outputCb);
@@ -172,8 +276,23 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
         ALOGE("Failed to setup input format.");
         return false;
     }
-    if (!setupInitialOutput()) {
-        ALOGE("Unable to setup initial output");
+    /* Iris1/VPU5 rejects a CAPTURE STREAMON that happens before the first
+     * input AU is queued (firmware session error 0x1004 / Err_Fatal), so
+     * defer the CAPTURE buffers and STREAMON until the first SOURCE_CHANGE.
+     * The CAPTURE *format* must be negotiated before OUTPUT STREAMON: the
+     * driver's initial HFI config at STREAMON OUTPUT describes both planes
+     * (fmt_src and fmt_dst) and queries buffer requirements from it. */
+    if (!setupMinimalOutputFormat()) {
+        ALOGE("Failed to set the initial CAPTURE format.");
+        return false;
+    }
+
+    if (mInputQueue->allocateBuffers(kNumInputBuffers, V4L2_MEMORY_DMABUF) == 0) {
+        ALOGE("Failed to allocate input buffer.");
+        return false;
+    }
+    if (!mInputQueue->streamon()) {
+        ALOGE("Failed to streamon input queue.");
         return false;
     }
 
@@ -202,21 +321,13 @@ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t
     }
 
     // Setup the input format.
-    auto format = mInputQueue->setFormat(inputPixelFormat, ui::Size(), inputBufferSize, 0);
+    auto format = mInputQueue->setFormat(inputPixelFormat, mInitialSize, inputBufferSize, 0);
     if (!format) {
         ALOGE("Failed to call IOCTL to set input format.");
         return false;
     }
     ALOG_ASSERT(format->fmt.pix_mp.pixelformat == inputPixelFormat);
 
-    if (mInputQueue->allocateBuffers(kNumInputBuffers, V4L2_MEMORY_DMABUF) == 0) {
-        ALOGE("Failed to allocate input buffer.");
-        return false;
-    }
-    if (!mInputQueue->streamon()) {
-        ALOGE("Failed to streamon input queue.");
-        return false;
-    }
     return true;
 }
 
@@ -279,7 +390,8 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
             minResolution.set(128, 128);
         }
 
-        if (mOutputQueue->setFormat(pixfmt, minResolution, 0) != std::nullopt) {
+        const ui::Size initialSize = mInitialSize.isEmpty() ? minResolution : mInitialSize;
+        if (mOutputQueue->setFormat(pixfmt, initialSize, 0) != std::nullopt) {
             return true;
         }
     }
@@ -315,8 +427,17 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     if (!adjustedFormat) {
         return false;
     }
-    mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
-    mVisibleRect = getVisibleRect(mCodedSize);
+    const auto& pix = adjustedFormat->fmt.pix_mp;
+    const unsigned stride = pix.plane_fmt[0].bytesperline ? pix.plane_fmt[0].bytesperline
+                                                        : pix.width;
+    const bool tenBit = pix.pixelformat == V4L2_PIX_FMT_P010 ||
+                        pix.pixelformat == V4L2_PIX_FMT_QC10C;
+    const size_t rowBytes = stride * (tenBit ? 2 : 3) / 2;
+    unsigned bufferHeight = pix.height;
+    if (rowBytes && pix.plane_fmt[0].sizeimage > rowBytes * bufferHeight)
+        bufferHeight = (pix.plane_fmt[0].sizeimage + rowBytes - 1) / rowBytes;
+    mCodedSize.set(stride, bufferHeight);
+    mVisibleRect = getVisibleRect(ui::Size(pix.width, pix.height));
 
     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
@@ -351,7 +472,6 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
     ATRACE_CALL();
     ALOGV("%s(id=%d)", __func__, buffer->id);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-
     if (mState == State::Error) {
         ALOGE("Ignore due to error state.");
         mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(std::move(decodeCb),
@@ -359,8 +479,38 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
         return;
     }
 
+    // Buffer standalone Annex-B CSD (SPS/PPS/VPS) and prepend it to the first
+    // VCL access unit; Iris1/VPU5 rejects CSD-only ETBs.
+    if (!mIsSecure && buffer->codecConfig &&
+        (mCodec == VideoCodec::H264 || mCodec == VideoCodec::HEVC)) {
+        C2ReadView view = buffer->dmabuf.map().get();
+        if (view.error() == C2_OK && view.data()) {
+            const size_t copyLen =
+                    std::min(buffer->size, static_cast<size_t>(view.capacity()));
+            mPendingCsd.insert(mPendingCsd.end(), view.data(), view.data() + copyLen);
+            ALOGI("Buffered %zu bytes CSD (total %zu bytes)", copyLen, mPendingCsd.size());
+        }
+        mTaskRunner->PostTask(
+                FROM_HERE,
+                ::base::BindOnce(std::move(decodeCb), VideoDecoder::DecodeStatus::kOk));
+        return;
+    }
+
     if (mState == State::Idle) {
         setState(State::Decoding);
+    }
+
+    /* The output format is not negotiated until the first SOURCE_CHANGE
+     * when the initial CAPTURE setup is deferred; changeResolution() creates
+     * the frame pool as soon as the driver reports the coded size. */
+    if (!mVideoFramePool && mOutputQueue->isStreaming()) {
+        if (!setupFramePool()) {
+            mTaskRunner->PostTask(FROM_HERE,
+                                  ::base::BindOnce(std::move(decodeCb),
+                                                   VideoDecoder::DecodeStatus::kError));
+            onError();
+            return;
+        }
     }
 
     // To determine if the DRC is pending, the access to the frame data is
@@ -508,6 +658,56 @@ void V4L2Decoder::pumpDecodeRequest() {
         ALOGV("QBUF to input queue, bitstreadId=%d", bitstreamId);
         inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
         size_t planeSize = inputBuffer->getPlaneSize(0);
+
+        int stagingFd = -1;
+        if (!mPendingCsd.empty() && !mIsSecure) {
+            C2ReadView view = request.buffer->dmabuf.map().get();
+            if (view.error() == C2_OK && view.data()) {
+                const size_t frameLen =
+                        std::min(request.buffer->size, static_cast<size_t>(view.capacity()));
+                if (hasInbandParameterSet(view.data(), frameLen, mCodec)) {
+                    ALOGI("First AU already has in-band SPS; dropping %zu bytes buffered CSD",
+                          mPendingCsd.size());
+                    mPendingCsd.clear();
+                } else {
+                    const size_t totalSize = mPendingCsd.size() + frameLen;
+                    if (totalSize > planeSize) {
+                        ALOGE("CSD+AU size (%zu) exceeds input planeSize (%zu)", totalSize,
+                              planeSize);
+                        onError();
+                        return;
+                    }
+                    stagingFd = allocCsdStagingDmaBuf(mPendingCsd, view.data(), frameLen,
+                                                      planeSize);
+                    if (stagingFd < 0) {
+                        onError();
+                        return;
+                    }
+                    ALOGI("Prepended %zu bytes CSD to bitstreamId=%d (total=%zu)",
+                          mPendingCsd.size(), bitstreamId, totalSize);
+                    inputBuffer->setPlaneDataOffset(0, 0);
+                    inputBuffer->setPlaneBytesUsed(0, totalSize);
+                    // Staging fd will be closed after QBUF; invalidate slot cache.
+                    mLastDmaBufferId[inputBuffer->bufferId()] = 0;
+                    mPendingCsd.clear();
+                }
+            }
+        }
+
+        if (stagingFd >= 0) {
+            std::vector<int> fds = {stagingFd};
+            bool queued = std::move(*inputBuffer).queueDMABuf(fds);
+            close(stagingFd);
+            if (!queued) {
+                ALOGE("%s(): Failed to QBUF CSD-prepended input, bitstreamId=%d", __func__,
+                      bitstreamId);
+                onError();
+                return;
+            }
+            mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
+            continue;
+        }
+
         if (request.buffer->size > planeSize) {
             ALOGE("The input size (%zu) is not enough, we need %zu", planeSize,
                   request.buffer->size);
@@ -519,6 +719,7 @@ void V4L2Decoder::pumpDecodeRequest() {
               request.buffer->offset);
         inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
         inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
+        syncDmaBufForDevice(request.buffer->dmabuf.handle()->data[0]);
         std::vector<int> fds;
         fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
         if (!std::move(*inputBuffer).queueDMABuf(fds)) {
@@ -526,7 +727,6 @@ void V4L2Decoder::pumpDecodeRequest() {
             onError();
             return;
         }
-
         mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
     }
 }
@@ -611,7 +811,6 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
           mOutputQueue->allocatedBuffersCount());
 
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-
     if (mState == State::Error) return;
 
     // Dequeue output and input queue.
@@ -735,6 +934,32 @@ bool V4L2Decoder::dequeueResolutionChangeEvent() {
     return false;
 }
 
+bool V4L2Decoder::setupFramePool() {
+    ATRACE_CALL();
+    ALOGV("%s()", __func__);
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    if (mVideoFramePool) return true;
+
+    const std::optional<struct v4l2_format> format = getFormatInfo();
+    if (!format) {
+        ALOGE("Failed to get output format for frame pool");
+        return false;
+    }
+    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
+                                          ? HalPixelFormat::YCBCR_P010
+                                          : HalPixelFormat::YCBCR_420_888;
+    mVideoFramePool =
+            mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
+    if (!mVideoFramePool) {
+        ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
+        return false;
+    }
+
+    tryFetchVideoFrame();
+    return true;
+}
+
 bool V4L2Decoder::changeResolution() {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
@@ -760,20 +985,7 @@ bool V4L2Decoder::changeResolution() {
     // Release the previous VideoFramePool before getting a new one to guarantee only one pool
     // exists at the same time.
     mVideoFramePool.reset();
-    // Use flexible pixel 420 format YCBCR_420_888 for 8-bit and P010 for 10-bit.
-    const std::optional<struct v4l2_format> format = getFormatInfo();
-    HalPixelFormat outputFormat = format->fmt.pix_mp.pixelformat == V4L2_PIX_FMT_P010
-                                          ? HalPixelFormat::YCBCR_P010
-                                          : HalPixelFormat::YCBCR_420_888;
-    mVideoFramePool =
-            mGetPoolCb.Run(mCodedSize, outputFormat, mOutputQueue->allocatedBuffersCount());
-    if (!mVideoFramePool) {
-        ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
-        return false;
-    }
-
-    tryFetchVideoFrame();
-    return true;
+    return setupFramePool();
 }
 
 bool V4L2Decoder::setupOutputFormat(const ui::Size& size, const uint32_t requestedpixfmt) {
@@ -873,20 +1085,26 @@ void V4L2Decoder::onVideoFrameReady(
             // will be kept alive by the C2GraphicBlock instance.
             ALOGW("%s(): The frame have been supplied again, despite being already enqueued",
                   __func__);
-            tryFetchVideoFrame();
-            return;
         }
-    } else if (mBlockIdToV4L2Id.size() < mOutputQueue->allocatedBuffersCount()) {
-        // If this is the first time we see this block, give it the next
-        // available V4L2 buffer.
-        const size_t v4l2BufferId = mBlockIdToV4L2Id.size();
-        mBlockIdToV4L2Id.emplace(blockId, v4l2BufferId);
-        outputBuffer = mOutputQueue->getFreeBuffer(v4l2BufferId);
-        ALOG_ASSERT(v4l2BufferId == outputBuffer->bufferId());
-    } else {
-        // If this happens, this is a bug in VideoFramePool. It should never
-        // provide more blocks than we have V4L2 buffers.
-        ALOGE("Got more different blocks than we have V4L2 buffers for.");
+    }
+
+    if (!outputBuffer) {
+        // Either this is a newly allocated block (e.g., BASIC_GRAPHIC) or the
+        // previously mapped V4L2 slot is still in flight at the VPU. Grab any
+        // free V4L2 slot and evict its stale owner so the map stays 1:1 and
+        // bounded by allocatedBuffersCount().
+        outputBuffer = mOutputQueue->getFreeBuffer();
+        if (outputBuffer) {
+            const size_t v4l2BufferId = outputBuffer->bufferId();
+            for (auto it = mBlockIdToV4L2Id.begin(); it != mBlockIdToV4L2Id.end();) {
+                if (it->second == v4l2BufferId) {
+                    it = mBlockIdToV4L2Id.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            mBlockIdToV4L2Id[blockId] = v4l2BufferId;
+        }
     }
 
     if (!outputBuffer) {

@@ -14,14 +14,16 @@ namespace android {
 // The ConstBitstreamBuffer class can be used to store non-modifiable encoded video data.
 struct ConstBitstreamBuffer {
     ConstBitstreamBuffer(const int32_t id, C2ConstLinearBlock dmabuf, const size_t offset,
-                         const size_t size)
-          : id(id), dmabuf(std::move(dmabuf)), offset(offset), size(size) {}
+                         const size_t size, const bool codecConfig = false)
+          : id(id), dmabuf(std::move(dmabuf)), offset(offset), size(size),
+            codecConfig(codecConfig) {}
     ~ConstBitstreamBuffer() = default;
 
     const int32_t id;
     C2ConstLinearBlock dmabuf;
     const size_t offset;
     const size_t size;
+    const bool codecConfig;
 };
 
 // The BitstreamBuffer class can be used to store modifiable encoded video data.

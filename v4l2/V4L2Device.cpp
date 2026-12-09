@@ -946,7 +946,11 @@ bool V4L2Queue::queueBuffer(struct v4l2_buffer* v4l2Buffer) {
 
     int ret = mDevice->ioctl(VIDIOC_QBUF, v4l2Buffer);
     if (ret) {
-        ALOGEQ("VIDIOC_QBUF failed");
+        const int err = errno;
+        const unsigned fd = v4l2Buffer->memory == V4L2_MEMORY_DMABUF ?
+                v4l2Buffer->m.planes[0].m.fd : ~0u;
+        ALOGEQ("VIDIOC_QBUF failed: errno=%d (%s) index=%u length=%u fd=%u",
+               err, strerror(err), v4l2Buffer->index, v4l2Buffer->length, fd);
         return false;
     }
 
@@ -1187,10 +1191,12 @@ int V4L2Device::ioctl(int request, void* arg) {
     return HANDLE_EINTR(::ioctl(mDeviceFd.get(), request, arg));
 }
 
-bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending) {
+bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, bool* buffersPending,
+                      bool* pollError) {
     struct pollfd pollfds[2];
     nfds_t nfds;
     int pollfd = -1;
+    if (pollError) *pollError = false;
 
     pollfds[0].fd = mDevicePollInterruptFd.get();
     pollfds[0].events = POLLIN | POLLERR;
@@ -1202,18 +1208,27 @@ bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, boo
         pollfds[nfds].events = POLLERR | POLLPRI;
         if (pollBuffers) {
             ALOGV("will poll buffers");
+            /* M2M reports completed OUTPUT (bitstream) buffers as POLLOUT and
+             * completed CAPTURE buffers as POLLIN; both are needed here. */
             pollfds[nfds].events |= POLLIN | POLLOUT;
         }
         pollfd = nfds;
         nfds++;
     }
 
-    if (HANDLE_EINTR(::poll(pollfds, nfds, -1)) == -1) {
+    int poll_ret = HANDLE_EINTR(::poll(pollfds, nfds, -1));
+    if (poll_ret == -1) {
         ALOGE("poll() failed");
         return false;
     }
+    bool bareErr = false;
+    if (pollfd != -1) {
+        __poll_t revents = pollfds[pollfd].revents;
+        bareErr = (revents & POLLERR) && !(revents & (POLLPRI | POLLIN | POLLOUT));
+    }
     *eventPending = (pollfd != -1 && pollfds[pollfd].revents & POLLPRI);
     *buffersPending = (pollfd != -1 && pollfds[pollfd].revents & (POLLIN | POLLOUT));
+    if (pollError) *pollError = bareErr;
     return true;
 }
 
@@ -2564,7 +2579,8 @@ const V4L2Device::DeviceInfos& V4L2Device::getDeviceInfosForType(V4L2Device::Typ
     }
 
     DeviceInfos deviceInfos;
-    for (int i = 0; i < 10; ++i) {
+    /* Cameras take the low minors; the Venus M2M nodes can be above 9. */
+    for (int i = 0; i < 32; ++i) {
         std::string path = base::StringPrintf("%s%d", kVideoDevicePattern, i);
 
         scoped_refptr<V4L2Device> device = V4L2Device::create();

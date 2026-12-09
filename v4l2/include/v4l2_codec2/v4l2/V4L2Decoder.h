@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <base/callback.h>
 #include <base/memory/weak_ptr.h>
@@ -40,8 +41,9 @@ class V4L2Decoder : public VideoDecoder {
 public:
     static std::unique_ptr<VideoDecoder> Create(
             uint32_t debugStreamId, const VideoCodec& codec, const size_t inputBufferSize,
-            const size_t minNumOutputBuffers, GetPoolCB getPoolCB, OutputCB outputCb,
-            ErrorCB errorCb, scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure);
+            const ui::Size& initialSize, const size_t minNumOutputBuffers, GetPoolCB getPoolCB,
+            OutputCB outputCb, ErrorCB errorCb,
+            scoped_refptr<::base::SequencedTaskRunner> taskRunner, bool isSecure);
     ~V4L2Decoder() override;
 
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
@@ -71,13 +73,15 @@ private:
 
     V4L2Decoder(uint32_t debugStreamId, scoped_refptr<::base::SequencedTaskRunner> taskRunner);
     bool start(const VideoCodec& codec, const size_t inputBufferSize,
-               const size_t minNumOutputBuffers, GetPoolCB getPoolCb, OutputCB outputCb,
-               ErrorCB errorCb, bool isSecure);
+               const ui::Size& initialSize, const size_t minNumOutputBuffers,
+               GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb, bool isSecure);
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     // Sets minimal resolution and allocates minimal amount of output buffers for
     // drain done signaling.
     bool setupInitialOutput();
+    // Creates the output frame pool and queues frames to the V4L2 capture queue.
+    bool setupFramePool();
     // Find the first output format and sets output to its minimal resolution.
     bool setupMinimalOutputFormat();
     // Allocates the at least |minOutputBuffersCount| of output buffers using set format
@@ -115,6 +119,9 @@ private:
 
     std::queue<DecodeRequest> mDecodeRequests;
     std::map<int32_t, DecodeCB> mPendingDecodeCbs;
+    // Buffered Annex-B codec-specific data (SPS/PPS/VPS) prepended to the
+    // first VCL access unit so Iris1/VPU5 never receives CSD-only ETBs.
+    std::vector<uint8_t> mPendingCsd;
     // Marks that we need to wait for DRC before drain can complete.
     bool mPendingDRC = false;
     // Holds information about secure playback, which won't allow decoder to
@@ -137,6 +144,7 @@ private:
     DecodeCB mDrainCb;
     ErrorCB mErrorCb;
 
+    ui::Size mInitialSize;
     ui::Size mCodedSize;
     Rect mVisibleRect;
 

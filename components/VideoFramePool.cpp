@@ -38,7 +38,14 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
     case V4L2AllocatorId::SECURE_GRAPHIC:
         FALLTHROUGH;
     case C2PlatformAllocatorStore::BUFFERQUEUE: {
-        auto dmabufId = android::getDmabufId(block.handle()->data[0]);
+        // Buffer-queue backed blocks may have a null native handle when the
+        // client owns the allocation. Use the dmabuf ID from the first plane.
+        auto handle = block.handle();
+        if (!handle || !handle->numFds) {
+            ALOGE("%s(): buffer-queue block has no dmabuf handle", __func__);
+            return std::nullopt;
+        }
+        auto dmabufId = android::getDmabufId(handle->data[0]);
         if (!dmabufId) {
             return std::nullopt;
         }
@@ -48,7 +55,7 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
         std::shared_ptr<_C2BlockPoolData> blockPoolData =
                 _C2BlockFactory::GetGraphicBlockPoolData(block);
         struct AHardwareBuffer *buf;
-        if (blockPoolData->getType() != _C2BlockPoolData::TYPE_AHWBUFFER) {
+        if (!blockPoolData || blockPoolData->getType() != _C2BlockPoolData::TYPE_AHWBUFFER) {
             ALOGE("Blockpool type must be AHardwareBuffer for IGBA.");
             return std::nullopt;
         }
@@ -74,16 +81,26 @@ std::optional<uint32_t> VideoFramePool::getBufferIdFromGraphicBlock(C2BlockPool&
     case V4L2AllocatorId::SECURE_LINEAR: {
         std::shared_ptr<_C2BlockPoolData> blockPoolData =
                 _C2BlockFactory::GetGraphicBlockPoolData(block);
-        if (blockPoolData->getType() != _C2BlockPoolData::TYPE_BUFFERPOOL) {
-            ALOGE("Obtained C2GraphicBlock is not bufferpool-backed.");
+        if (blockPoolData && blockPoolData->getType() == _C2BlockPoolData::TYPE_BUFFERPOOL) {
+            std::shared_ptr<BufferPoolData> bpData;
+            if (!_C2BlockFactory::GetBufferPoolData(blockPoolData, &bpData) || !bpData) {
+                ALOGE("BufferPoolData unavailable in block.");
+                return std::nullopt;
+            }
+            return bpData->mId;
+        }
+        // C2BasicGraphicBlockPool (ID=1) allocates raw gralloc blocks with no
+        // _C2BlockPoolData. Fall back to the first-plane dmabuf inode ID.
+        auto handle = block.handle();
+        if (!handle || !handle->numFds) {
+            ALOGE("%s(): gralloc block has no dmabuf handle", __func__);
             return std::nullopt;
         }
-        std::shared_ptr<BufferPoolData> bpData;
-        if (!_C2BlockFactory::GetBufferPoolData(blockPoolData, &bpData) || !bpData) {
-            ALOGE("BufferPoolData unavailable in block.");
+        auto dmabufId = android::getDmabufId(handle->data[0]);
+        if (!dmabufId) {
             return std::nullopt;
         }
-        return bpData->mId;
+        return dmabufId.value();
     }
     }
 
@@ -245,13 +262,17 @@ void VideoFramePool::getVideoFrameTask() {
     }
 
     std::optional<uint32_t> bufferId;
+    const bool isBasicGraphic = (mBlockPool->getLocalId() == C2BlockPool::BASIC_GRAPHIC);
     if (err == C2_OK) {
         bufferId = getBufferIdFromGraphicBlock(*mBlockPool, *block);
 
         if (bufferId) {
             ALOGV("%s(): Got buffer with id = %u", __func__, *bufferId);
 
-            if (shouldDropBuffer(*bufferId)) {
+            // BASIC_GRAPHIC allocates a fresh dmabuf per fetch rather than
+            // recycling a fixed pool; dropping unknown IDs would stall after
+            // mNumBuffers frames.
+            if (!isBasicGraphic && shouldDropBuffer(*bufferId)) {
                 // We drop buffer, since we got more then needed.
                 ALOGV("%s(): Dropping allocated buffer with id = %u", __func__, *bufferId);
                 bufferId = std::nullopt;
@@ -290,7 +311,9 @@ void VideoFramePool::getVideoFrameTask() {
         // Only pass the frame + id pair if both have successfully been obtained.
         // Otherwise exit the loop so a nullopt is passed to the client.
         frameWithBlockId = std::make_pair(std::move(frame), *bufferId);
-        mBuffers.insert(*bufferId);
+        if (!isBasicGraphic) {
+            mBuffers.insert(*bufferId);
+        }
     } else {
         ALOGE("%s(): Failed to generate VideoFrame or get the buffer id.", __func__);
     }
