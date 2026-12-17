@@ -49,6 +49,7 @@ public:
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
     void flush() override;
+    size_t getMinInputBufferSize() const override { return mInputBufferSize; }
 
 private:
     static constexpr size_t kNumInputBuffers = 16;
@@ -112,6 +113,8 @@ private:
 
     scoped_refptr<V4L2Device> mDevice;
     scoped_refptr<V4L2Queue> mInputQueue;
+    // Input buffer size required by the driver.
+    size_t mInputBufferSize = 0;
     scoped_refptr<V4L2Queue> mOutputQueue;
 
     // Contains the initial EOS buffer, until DRC event is dequeued.

@@ -37,6 +37,9 @@ public:
     virtual void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) = 0;
     virtual void drain(DecodeCB drainCb) = 0;
     virtual void flush() = 0;
+
+    // The minimum capacity of input buffers, or 0 if there is none.
+    virtual size_t getMinInputBufferSize() const { return 0; }
 };
 
 }  // namespace android

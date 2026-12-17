@@ -313,6 +313,7 @@ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t
         return false;
     }
     ALOG_ASSERT(format->fmt.pix_mp.pixelformat == inputPixelFormat);
+    mInputBufferSize = format->fmt.pix_mp.plane_fmt[0].sizeimage;
 
     return true;
 }

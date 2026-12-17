@@ -11,7 +11,9 @@
 #include <inttypes.h>
 #include <linux/videodev2.h>
 #include <stdint.h>
+#include <string.h>
 
+#include <algorithm>
 #include <memory>
 
 #include <C2.h>
@@ -460,11 +462,58 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     processWorkBuffer(bitstreamId, linearBlock, false);
 }
 
+std::optional<C2ConstLinearBlock> DecodeComponent::copyToInputBlock(
+        const C2ConstLinearBlock& block) {
+    C2ReadView src = block.map().get();
+    if (src.error() != C2_OK) {
+        ALOGE("Failed to map the input buffer: %d", src.error());
+        return std::nullopt;
+    }
+
+    std::shared_ptr<C2BlockPool> pool;
+    c2_status_t status = GetCodec2BlockPool(C2BlockPool::BASIC_LINEAR, nullptr, &pool);
+    if (status != C2_OK) {
+        ALOGE("Failed to get the linear block pool: %d", status);
+        return std::nullopt;
+    }
+
+    const size_t size = block.size();
+    const size_t capacity = std::max(size, mDecoder->getMinInputBufferSize());
+    const C2MemoryUsage usage = {C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
+    std::shared_ptr<C2LinearBlock> copy;
+    status = pool->fetchLinearBlock(capacity, usage, &copy);
+    if (status != C2_OK) {
+        ALOGE("Failed to allocate a linear block of %zu bytes: %d", capacity, status);
+        return std::nullopt;
+    }
+
+    C2WriteView dst = copy->map().get();
+    if (dst.error() != C2_OK) {
+        ALOGE("Failed to map the linear block: %d", dst.error());
+        return std::nullopt;
+    }
+    memcpy(dst.data(), src.data(), size);
+
+    return copy->share(0, size, C2Fence());
+}
+
 void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
                                         const C2ConstLinearBlock& linearBlock,
                                         bool codecConfig) {
+    // The decoder may need larger input buffers than clients using the block
+    // model (e.g. the thumbnail extractor) send, as they size the blocks to the
+    // frame.
+    std::optional<C2ConstLinearBlock> copy;
+    if (linearBlock.capacity() < mDecoder->getMinInputBufferSize()) {
+        copy = copyToInputBlock(linearBlock);
+        if (!copy) {
+            reportError(C2_NO_MEMORY);
+            return;
+        }
+    }
+    const C2ConstLinearBlock& inputBlock = copy ? *copy : linearBlock;
     std::unique_ptr<ConstBitstreamBuffer> buffer = std::make_unique<ConstBitstreamBuffer>(
-            bitstreamId, linearBlock, linearBlock.offset(), linearBlock.size(), codecConfig);
+            bitstreamId, inputBlock, inputBlock.offset(), inputBlock.size(), codecConfig);
     if (!buffer) {
         reportError(C2_CORRUPTED);
         return;
