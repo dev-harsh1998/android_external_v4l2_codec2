@@ -41,6 +41,7 @@ cc_library {
         "libcutils",
         "liblog",
         "libsfplugin_ccodec_utils",
+        "libstagefright_aidl_bufferpool2",
         "libstagefright_bufferqueue_helper",
         "libstagefright_foundation",
         "libui",
