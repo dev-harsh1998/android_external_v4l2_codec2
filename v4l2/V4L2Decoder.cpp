@@ -190,6 +190,8 @@ V4L2Decoder::~V4L2Decoder() {
         mDevice->stopPolling();
     }
     mPendingCsd.clear();
+    mSavedCsd.clear();
+    mCsdConsumed = false;
 
     // Streamoff OUTPUT first so Iris1 issues HFI_FLUSH_ALL before CAPTURE
     // triggers SESSION_STOP + RELEASE_RESOURCES + SESSION_END.
@@ -487,6 +489,11 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
         if (view.error() == C2_OK && view.data()) {
             const size_t copyLen =
                     std::min(buffer->size, static_cast<size_t>(view.capacity()));
+            if (mCsdConsumed) {
+                mSavedCsd.clear();
+                mCsdConsumed = false;
+            }
+            mSavedCsd.insert(mSavedCsd.end(), view.data(), view.data() + copyLen);
             mPendingCsd.insert(mPendingCsd.end(), view.data(), view.data() + copyLen);
             ALOGI("Buffered %zu bytes CSD (total %zu bytes)", copyLen, mPendingCsd.size());
         }
@@ -669,6 +676,7 @@ void V4L2Decoder::pumpDecodeRequest() {
                     ALOGI("First AU already has in-band SPS; dropping %zu bytes buffered CSD",
                           mPendingCsd.size());
                     mPendingCsd.clear();
+                    mCsdConsumed = true;
                 } else {
                     const size_t totalSize = mPendingCsd.size() + frameLen;
                     if (totalSize > planeSize) {
@@ -690,6 +698,7 @@ void V4L2Decoder::pumpDecodeRequest() {
                     // Staging fd will be closed after QBUF; invalidate slot cache.
                     mLastDmaBufferId[inputBuffer->bufferId()] = 0;
                     mPendingCsd.clear();
+                    mCsdConsumed = true;
                 }
             }
         }
@@ -757,6 +766,8 @@ void V4L2Decoder::flush() {
     // Streamoff both V4L2 queues to drop input and output buffers.
     const bool isOutputStreaming = mOutputQueue->isStreaming();
     mDevice->stopPolling();
+    // Stop OUTPUT before CAPTURE so Iris1 runs HFI_FLUSH_ALL before teardown.
+    mInputQueue->streamoff();
     mOutputQueue->streamoff();
 
     // Extract currently enqueued output picture buffers to be queued later first.
@@ -774,7 +785,11 @@ void V4L2Decoder::flush() {
     }
     mFrameAtDevice.clear();
 
-    mInputQueue->streamoff();
+    // Re-arm saved Annex-B CSD (SPS/PPS/VPS) for the first post-seek AU in case
+    // the driver closed the HFI session on full STREAMOFF.
+    if (!mSavedCsd.empty()) {
+        mPendingCsd = mSavedCsd;
+    }
 
     // Streamon both V4L2 queues.
     mInputQueue->streamon();

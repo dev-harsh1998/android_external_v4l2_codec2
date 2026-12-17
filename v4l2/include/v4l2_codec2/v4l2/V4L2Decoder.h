@@ -122,6 +122,8 @@ private:
     // Buffered Annex-B codec-specific data (SPS/PPS/VPS) prepended to the
     // first VCL access unit so Iris1/VPU5 never receives CSD-only ETBs.
     std::vector<uint8_t> mPendingCsd;
+    std::vector<uint8_t> mSavedCsd;
+    bool mCsdConsumed = false;
     // Marks that we need to wait for DRC before drain can complete.
     bool mPendingDRC = false;
     // Holds information about secure playback, which won't allow decoder to
