@@ -14,6 +14,7 @@
 
 #include <fcntl.h>
 #include <inttypes.h>
+#include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <linux/videodev2.h>
 #include <poll.h>
@@ -502,6 +503,21 @@ bool V4L2WritableBufferRef::queueDMABuf(const std::vector<int>& fds) && {
 
     size_t numPlanes = self.planesCount();
     for (size_t i = 0; i < numPlanes; i++) self.mBufferData->mV4l2Buffer.m.planes[i].m.fd = fds[i];
+
+    // The device reads buffers of OUTPUT queues. Codec2 fills them through
+    // CPU mappings without cache maintenance, and V4L2 maps a DMA-buf for the
+    // device only when it is first queued, so flush the CPU caches here.
+    if (V4L2_TYPE_IS_OUTPUT(self.mBufferData->mV4l2Buffer.type)) {
+        std::set<int> synced;
+        for (size_t i = 0; i < numPlanes; i++) {
+            if (!synced.insert(fds[i]).second) continue;
+            struct dma_buf_sync sync = {DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE};
+            if (HANDLE_EINTR(ioctl(fds[i], DMA_BUF_IOCTL_SYNC, &sync)) == 0) {
+                sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+                HANDLE_EINTR(ioctl(fds[i], DMA_BUF_IOCTL_SYNC, &sync));
+            }
+        }
+    }
 
     return std::move(self).doQueue();
 }

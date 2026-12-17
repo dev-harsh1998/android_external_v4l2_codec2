@@ -16,8 +16,6 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include <linux/dma-buf.h>
-
 #include <algorithm>
 #include <vector>
 
@@ -49,19 +47,6 @@ namespace {
 
 // Extra buffers for transmitting in the whole video pipeline.
 constexpr size_t kNumExtraOutputBuffers = 4;
-
-// The C2 input block is written through the CPU cache before it is queued.
-// Clean it for the device; otherwise the firmware can read stale bitstream
-// data and never emit the initial sequence-change event.
-int syncDmaBufForDevice(int fd) {
-    struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
-    int ret = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
-
-    if (ret < 0) {
-        ALOGW("Failed to sync input dma-buf fd %d: %s", fd, strerror(errno));
-    }
-    return ret;
-}
 
 bool hasInbandParameterSet(const uint8_t* data, size_t len, std::optional<VideoCodec> codec) {
     if (!data || len < 4 || !codec) return false;
@@ -116,7 +101,6 @@ int allocCsdStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* frameD
     memcpy(dst, csd.data(), csd.size());
     memcpy(dst + csd.size(), frameData, frameSize);
     munmap(map, allocLen);
-    syncDmaBufForDevice(dmabufFd);
     return dmabufFd;
 }
 
@@ -730,7 +714,6 @@ void V4L2Decoder::pumpDecodeRequest() {
               request.buffer->offset);
         inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
         inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
-        syncDmaBufForDevice(request.buffer->dmabuf.handle()->data[0]);
         std::vector<int> fds;
         fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
         if (!std::move(*inputBuffer).queueDMABuf(fds)) {
