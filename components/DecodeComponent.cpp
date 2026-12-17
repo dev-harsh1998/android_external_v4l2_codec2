@@ -186,9 +186,9 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
     }
 
     // (b/157113946): Prevent malicious dynamic resolution change exhausts system memory.
-    constexpr int kMaximumSupportedArea = 8192 * 4352;
+    constexpr int kMaximumSupportedArea = 4096 * 4096;
     if (getArea(size).value_or(INT_MAX) > kMaximumSupportedArea) {
-        ALOGE("The output size (%dx%d) is larger than supported size (8192x4352)", size.width,
+        ALOGE("The output size (%dx%d) is larger than supported size (4096x4096)", size.width,
               size.height);
         reportError(C2_BAD_VALUE);
         return nullptr;
