@@ -430,15 +430,17 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
         return false;
     }
     const auto& pix = adjustedFormat->fmt.pix_mp;
-    const unsigned stride = pix.plane_fmt[0].bytesperline ? pix.plane_fmt[0].bytesperline
-                                                        : pix.width;
     const bool tenBit = pix.pixelformat == V4L2_PIX_FMT_P010 ||
                         pix.pixelformat == V4L2_PIX_FMT_QC10C;
-    const size_t rowBytes = stride * (tenBit ? 2 : 3) / 2;
+    const unsigned bytesPerPixel = tenBit ? 2 : 1;
+    const unsigned strideBytes =
+            pix.plane_fmt[0].bytesperline ? pix.plane_fmt[0].bytesperline
+                                          : pix.width * bytesPerPixel;
+    const size_t rowBytes = static_cast<size_t>(strideBytes) * 3 / 2;
     unsigned bufferHeight = pix.height;
     if (rowBytes && pix.plane_fmt[0].sizeimage > rowBytes * bufferHeight)
         bufferHeight = (pix.plane_fmt[0].sizeimage + rowBytes - 1) / rowBytes;
-    mCodedSize.set(stride, bufferHeight);
+    mCodedSize.set(strideBytes / bytesPerPixel, bufferHeight);
     mVisibleRect = getVisibleRect(ui::Size(pix.width, pix.height));
 
     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
@@ -1100,14 +1102,13 @@ void V4L2Decoder::onVideoFrameReady(
             // will be kept alive by the C2GraphicBlock instance.
             ALOGW("%s(): The frame have been supplied again, despite being already enqueued",
                   __func__);
+            tryFetchVideoFrame();
+            return;
         }
-    }
-
-    if (!outputBuffer) {
-        // Either this is a newly allocated block (e.g., BASIC_GRAPHIC) or the
-        // previously mapped V4L2 slot is still in flight at the VPU. Grab any
-        // free V4L2 slot and evict its stale owner so the map stays 1:1 and
-        // bounded by allocatedBuffersCount().
+    } else {
+        // This is a newly allocated block (e.g., BASIC_GRAPHIC). Grab any free
+        // V4L2 slot and evict its stale owner so the map stays 1:1 and bounded
+        // by allocatedBuffersCount().
         outputBuffer = mOutputQueue->getFreeBuffer();
         if (outputBuffer) {
             const size_t v4l2BufferId = outputBuffer->bufferId();
