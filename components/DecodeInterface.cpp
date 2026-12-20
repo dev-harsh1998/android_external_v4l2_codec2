@@ -82,17 +82,53 @@ C2R DecodeInterface::DefaultColorAspectsSetter(bool /* mayBlock */, C2P<T>& def)
 }
 
 // static
-C2R DecodeInterface::MergedColorAspectsSetter(bool /* mayBlock */,
-                                              C2P<C2StreamColorAspectsInfo::output>& merged,
-                                              const C2P<C2StreamColorAspectsTuning::output>& def,
-                                              const C2P<C2StreamColorAspectsInfo::input>& coded) {
+C2R DecodeInterface::MergedColorAspectsSetter(
+        bool /* mayBlock */, C2P<C2StreamColorAspectsInfo::output>& merged,
+        const C2P<C2StreamColorAspectsTuning::output>& def,
+        const C2P<C2StreamColorAspectsInfo::input>& coded,
+        const C2P<C2StreamPictureSizeInfo::output>& pictureSize) {
     // Take coded values for all specified fields, and default values for unspecified ones.
-    merged.set().range = coded.v.range == RANGE_UNSPECIFIED ? def.v.range : coded.v.range;
-    merged.set().primaries =
+    C2Color::range_t range =
+            coded.v.range == RANGE_UNSPECIFIED ? def.v.range : coded.v.range;
+    C2Color::primaries_t primaries =
             coded.v.primaries == PRIMARIES_UNSPECIFIED ? def.v.primaries : coded.v.primaries;
-    merged.set().transfer =
+    C2Color::transfer_t transfer =
             coded.v.transfer == TRANSFER_UNSPECIFIED ? def.v.transfer : coded.v.transfer;
-    merged.set().matrix = coded.v.matrix == MATRIX_UNSPECIFIED ? def.v.matrix : coded.v.matrix;
+    C2Color::matrix_t matrix =
+            coded.v.matrix == MATRIX_UNSPECIFIED ? def.v.matrix : coded.v.matrix;
+
+    if (range == RANGE_UNSPECIFIED || primaries == PRIMARIES_UNSPECIFIED ||
+        transfer == TRANSFER_UNSPECIFIED || matrix == MATRIX_UNSPECIFIED) {
+        // Match Android ColorUtils::setDefaultCodecColorAspectsIfNeeded() for any fields
+        // still unspecified, so HAL and framework agree on untagged streams.
+        const uint32_t width = pictureSize.v.width;
+        const uint32_t height = pictureSize.v.height;
+        C2Color::range_t fbRange = C2Color::RANGE_LIMITED;
+        C2Color::primaries_t fbPrimaries = C2Color::PRIMARIES_BT709;
+        C2Color::transfer_t fbTransfer = C2Color::TRANSFER_170M;
+        C2Color::matrix_t fbMatrix = C2Color::MATRIX_BT709;
+        if (width >= 3840 || height >= 3840 ||
+            static_cast<uint64_t>(width) * height >= 3840ULL * 1634ULL) {
+            fbPrimaries = C2Color::PRIMARIES_BT2020;
+            fbMatrix = C2Color::MATRIX_BT2020;
+        } else if ((width <= 720 && height > 480 && height <= 576) ||
+                   (height <= 720 && width > 480 && width <= 576)) {
+            fbPrimaries = C2Color::PRIMARIES_BT601_625;
+            fbMatrix = C2Color::MATRIX_BT601;
+        } else if ((width <= 720 && height <= 480) || (height <= 720 && width <= 480)) {
+            fbPrimaries = C2Color::PRIMARIES_BT601_525;
+            fbMatrix = C2Color::MATRIX_BT601;
+        }
+        if (range == RANGE_UNSPECIFIED) range = fbRange;
+        if (primaries == PRIMARIES_UNSPECIFIED) primaries = fbPrimaries;
+        if (transfer == TRANSFER_UNSPECIFIED) transfer = fbTransfer;
+        if (matrix == MATRIX_UNSPECIFIED) matrix = fbMatrix;
+    }
+
+    merged.set().range = range;
+    merged.set().primaries = primaries;
+    merged.set().transfer = transfer;
+    merged.set().matrix = matrix;
     return C2R::Ok();
 }
 
@@ -427,7 +463,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
                                                   .inRange(C2Color::MATRIX_UNSPECIFIED,
                                                            C2Color::MATRIX_OTHER)})
                              .withSetter(MergedColorAspectsSetter, mDefaultColorAspects,
-                                         mCodedColorAspects)
+                                         mCodedColorAspects, mSize)
                              .build());
     }
 }

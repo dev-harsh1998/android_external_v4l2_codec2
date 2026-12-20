@@ -68,12 +68,20 @@ bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<Video
         return false;
     }
 
-    // Convert ISO color aspects to ColorUtils::ColorAspects.
+    // Convert ISO color aspects to ColorUtils::ColorAspects. If VUI only had
+    // videoFullRangeFlag (no color_description_present_flag), leave primaries/transfer/matrix
+    // unspecified so the merged color-aspect fallback can apply the framework heuristic.
     ColorAspects colorAspects;
     ColorUtils::convertIsoColorAspectsToCodecAspects(
             aspects.primaries, aspects.transfer, aspects.coeffs, aspects.fullRange, colorAspects);
-    ALOGV("Parsed ColorAspects from bitstream: (R:%d, P:%d, M:%d, T:%d)", colorAspects.mRange,
-          colorAspects.mPrimaries, colorAspects.mMatrixCoeffs, colorAspects.mTransfer);
+    if (!aspects.hasColorDescription) {
+        colorAspects.mPrimaries = ColorAspects::PrimariesUnspecified;
+        colorAspects.mTransfer = ColorAspects::TransferUnspecified;
+        colorAspects.mMatrixCoeffs = ColorAspects::MatrixUnspecified;
+    }
+    ALOGV("Parsed ColorAspects from bitstream: (R:%d, P:%d, M:%d, T:%d desc=%d)", colorAspects.mRange,
+          colorAspects.mPrimaries, colorAspects.mMatrixCoeffs, colorAspects.mTransfer,
+          aspects.hasColorDescription);
 
     // Map ColorUtils::ColorAspects to C2StreamColorAspectsInfo::input parameter.
     if (!C2Mapper::map(colorAspects.mPrimaries, &codedAspects->primaries)) {
@@ -228,6 +236,7 @@ c2_status_t DecodeComponent::stop() {
         mDecoderTaskRunner = nullptr;
     }
 
+    mFirstAuColorAspectsChecked = false;
     mComponentState.store(ComponentState::STOPPED);
     return C2_OK;
 }
@@ -247,8 +256,10 @@ c2_status_t DecodeComponent::reset() {
     ALOGV("%s()", __func__);
     auto currentState = mComponentState.load();
 
-    if (currentState == ComponentState::STOPPED)
+    if (currentState == ComponentState::STOPPED) {
+        mFirstAuColorAspectsChecked = false;
         return C2_OK;
+    }
 
     return stop();
 }
@@ -435,20 +446,7 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
                mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
         // Try to parse color aspects from bitstream for CSD work of non-secure H264 codec or HEVC
         // codec (HEVC will only be CENCv3 which is parseable for secure).
-        C2StreamColorAspectsInfo::input codedAspects = {0u};
-        if (parseCodedColorAspects(linearBlock, mIntfImpl->getVideoCodec(), &codedAspects)) {
-            std::vector<std::unique_ptr<C2SettingResult>> failures;
-            c2_status_t status = mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures);
-            if (status != C2_OK) {
-                ALOGE("Failed to config color aspects to interface: %d", status);
-                reportError(status);
-                return;
-            }
-            // Record current frame index, color aspects should be updated only for output
-            // buffers whose frame indices are not less than this one.
-            mPendingColorAspectsChange = true;
-            mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
-        }
+        if (!tryParseColorAspects(work, linearBlock, /*isCsd=*/true)) return;
     }
 
     processWorkBuffer(bitstreamId, linearBlock, true);
@@ -459,7 +457,40 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     C2ConstLinearBlock linearBlock = work->input.buffers.front()->data().linearBlocks().front();
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
+    // Some streams do not submit a separate CSD work before the first AU. Try parsing VUI from
+    // the first regular input buffer once as a fallback; later frames are skipped, while CSD
+    // work is always parsed.
+    if (!mFirstAuColorAspectsChecked &&
+        !tryParseColorAspects(work, linearBlock, /*isCsd=*/false)) {
+        return;
+    }
     processWorkBuffer(bitstreamId, linearBlock, false);
+}
+
+bool DecodeComponent::tryParseColorAspects(const C2Work* work,
+                                           const C2ConstLinearBlock& linearBlock,
+                                           bool isCsd) {
+    // The non-CSD fallback runs only once even if the buffer contains no VUI.
+    if (!isCsd) mFirstAuColorAspectsChecked = true;
+    const auto codec = mIntfImpl->getVideoCodec();
+    if (!((!mIsSecure && codec == VideoCodec::H264) || codec == VideoCodec::HEVC)) return true;
+
+    C2StreamColorAspectsInfo::input codedAspects = {0u};
+    if (!parseCodedColorAspects(linearBlock, codec, &codedAspects)) return true;
+
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    c2_status_t status = mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures);
+    if (status != C2_OK) {
+        ALOGE("Failed to config color aspects to interface: %d", status);
+        reportError(status);
+        return false;
+    }
+    // Record current frame index, color aspects should be updated only for output
+    // buffers whose frame indices are not less than this one.
+    mPendingColorAspectsChange = true;
+    mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
+    mFirstAuColorAspectsChecked = true;
+    return true;
 }
 
 std::optional<C2ConstLinearBlock> DecodeComponent::copyToInputBlock(

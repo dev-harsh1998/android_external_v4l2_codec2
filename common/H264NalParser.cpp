@@ -216,6 +216,7 @@ bool H264NalParser::findCodedColorAspects(ColorAspects* colorAspects) {
                     return false;  // VUI transfer_characteristics
                 if (!br.getBitsGraceful(8, &colorAspects->coeffs))
                     return false;  // VUI matrix_coefficients
+                colorAspects->hasColorDescription = true;
                 return true;
             }
         }

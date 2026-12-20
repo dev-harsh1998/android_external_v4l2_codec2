@@ -16,10 +16,12 @@ class NalParser {
 public:
     // Parameters related to a video's color aspects.
     struct ColorAspects {
-        uint32_t primaries;
-        uint32_t transfer;
-        uint32_t coeffs;
-        bool fullRange;
+        uint32_t primaries = 0;
+        uint32_t transfer = 0;
+        uint32_t coeffs = 0;
+        bool fullRange = false;
+        // True when color_description_present_flag was set (primaries/transfer/coeffs parsed).
+        bool hasColorDescription = false;
     };
 
     NalParser(const uint8_t* data, size_t length);

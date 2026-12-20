@@ -49,10 +49,11 @@ private:
     template <typename T>
     static C2R DefaultColorAspectsSetter(bool mayBlock, C2P<T>& def);
 
-    static C2R MergedColorAspectsSetter(bool mayBlock,
-                                        C2P<C2StreamColorAspectsInfo::output>& merged,
-                                        const C2P<C2StreamColorAspectsTuning::output>& def,
-                                        const C2P<C2StreamColorAspectsInfo::input>& coded);
+    static C2R MergedColorAspectsSetter(
+            bool mayBlock, C2P<C2StreamColorAspectsInfo::output>& merged,
+            const C2P<C2StreamColorAspectsTuning::output>& def,
+            const C2P<C2StreamColorAspectsInfo::input>& coded,
+            const C2P<C2StreamPictureSizeInfo::output>& pictureSize);
 
     // The kind of the component; should be C2Component::KIND_DECODER.
     std::shared_ptr<C2ComponentKindSetting> mKind;

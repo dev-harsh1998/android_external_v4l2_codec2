@@ -345,6 +345,10 @@ bool HEVCNalParser::findCodedColorAspects(ColorAspects* colorAspects) {
             if (!br.getBitsGraceful(1, &videoFullRangeFlag))
                 return false;  // VUI videoFullRangeFlag
             colorAspects->fullRange = videoFullRangeFlag;
+            colorAspects->primaries = 0;
+            colorAspects->transfer = 0;
+            colorAspects->coeffs = 0;
+            colorAspects->hasColorDescription = false;
             uint32_t color_description_present_flag;
             if (!br.getBitsGraceful(1, &color_description_present_flag))
                 return false;  // VUI color_description_present_flag
@@ -355,8 +359,11 @@ bool HEVCNalParser::findCodedColorAspects(ColorAspects* colorAspects) {
                     return false;  // VUI transfer_characteristics
                 if (!br.getBitsGraceful(8, &colorAspects->coeffs))
                     return false;  // VUI matrix_coefficients
-                return true;
+                colorAspects->hasColorDescription = true;
             }
+            // video_signal_type_present_flag is enough to report fullRange; color description
+            // fields remain unspecified when color_description_present_flag is zero.
+            return true;
         }
     }
 

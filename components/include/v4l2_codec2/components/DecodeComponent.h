@@ -68,6 +68,8 @@ protected:
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
     void processWork(const int32_t bitstreamId, const C2Work* work);
+    bool tryParseColorAspects(const C2Work* work, const C2ConstLinearBlock& linearBlock,
+                              bool isCsd);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock,
                            bool codecConfig);
     // Copy |block| into a block of at least the decoder input size.
@@ -138,7 +140,9 @@ protected:
     // |mCurrentColorAspects| from component interface and reset the flag.
     bool mPendingColorAspectsChange = false;
     // The record of frame index to update color aspects. Details as above.
-    uint64_t mPendingColorAspectsChangeFrameIndex;
+    uint64_t mPendingColorAspectsChangeFrameIndex = 0;
+    // Whether the first non-CSD access unit has been checked for VUI color aspects.
+    bool mFirstAuColorAspectsChecked = false;
 
     // The device task runner and its sequence checker. We should interact with
     // |mDevice| on this.
