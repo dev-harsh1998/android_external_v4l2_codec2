@@ -2159,6 +2159,13 @@ std::optional<VideoFrameLayout> V4L2Device::v4L2FormatToVideoFrameLayout(
                                              yStrideAbs * pixMp.height / 2});
             ALOG_ASSERT(2u == planes.size());
             break;
+        case V4L2_PIX_FMT_P010:
+            // P010 is semi-planar like NV12 with 16-bit samples. bytesperline is the byte
+            // stride of both Y and interleaved CbCr planes; chroma height is ceil(height / 2).
+            planes.push_back(VideoFramePlane{yStride, yStrideAbs * pixMp.height,
+                                             yStrideAbs * ((pixMp.height + 1) / 2)});
+            ALOG_ASSERT(2u == planes.size());
+            break;
         case V4L2_PIX_FMT_YUV420:
         case V4L2_PIX_FMT_YVU420: {
             // The spec claims that two Cx rows (including padding) is exactly as long as one Y row
