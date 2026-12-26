@@ -423,8 +423,12 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
                                           : pix.width * bytesPerPixel;
     const size_t rowBytes = static_cast<size_t>(strideBytes) * 3 / 2;
     unsigned bufferHeight = pix.height;
-    if (rowBytes && pix.plane_fmt[0].sizeimage > rowBytes * bufferHeight)
+    // For NV12, Iris already aligns pix.height. Treating the trailing padding
+    // in sizeimage as extra luma rows shifts gralloc's UV offset.
+    if (pix.pixelformat != V4L2_PIX_FMT_NV12 && rowBytes &&
+        pix.plane_fmt[0].sizeimage > rowBytes * bufferHeight) {
         bufferHeight = (pix.plane_fmt[0].sizeimage + rowBytes - 1) / rowBytes;
+    }
     mCodedSize.set(strideBytes / bytesPerPixel, bufferHeight);
     mVisibleRect = getVisibleRect(ui::Size(pix.width, pix.height));
 
