@@ -67,17 +67,21 @@ bool hasInbandParameterSet(const uint8_t* data, size_t len, std::optional<VideoC
     return false;
 }
 
-int allocCsdStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* frameData,
-                          size_t frameSize, size_t minAllocSize) {
-    const size_t totalSize = csd.size() + frameSize;
-    const size_t allocLen = (std::max(totalSize, minAllocSize) + 4095u) & ~static_cast<size_t>(4095u);
+int allocInputStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* frameData,
+                            size_t frameSize, size_t planeSize) {
+    if (!decoder::rangeFits(csd.size(), frameSize, planeSize) || planeSize > SIZE_MAX - 4095u) {
+        ALOGE("CSD (%zu) and AU (%zu) do not fit input plane (%zu)", csd.size(), frameSize,
+              planeSize);
+        return -1;
+    }
+    const size_t allocLen = (planeSize + 4095u) & ~static_cast<size_t>(4095u);
 
     int heapFd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
     if (heapFd < 0) {
         heapFd = open("/dev/dma_heap/system-uncached", O_RDONLY | O_CLOEXEC);
     }
     if (heapFd < 0) {
-        ALOGE("Failed to open dma_heap for CSD staging: %s", strerror(errno));
+        ALOGE("Failed to open dma_heap for input staging: %s", strerror(errno));
         return -1;
     }
 
@@ -94,13 +98,13 @@ int allocCsdStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* frameD
     int dmabufFd = static_cast<int>(alloc.fd);
     void* map = mmap(nullptr, allocLen, PROT_READ | PROT_WRITE, MAP_SHARED, dmabufFd, 0);
     if (map == MAP_FAILED) {
-        ALOGE("mmap CSD staging dmabuf failed: %s", strerror(errno));
+        ALOGE("mmap input staging dmabuf failed: %s", strerror(errno));
         close(dmabufFd);
         return -1;
     }
 
     uint8_t* dst = static_cast<uint8_t*>(map);
-    memcpy(dst, csd.data(), csd.size());
+    if (!csd.empty()) memcpy(dst, csd.data(), csd.size());
     memcpy(dst + csd.size(), frameData, frameSize);
     munmap(map, allocLen);
     return dmabufFd;
@@ -478,22 +482,30 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
         return;
     }
 
+    if (!decoder::rangeFits(buffer->offset, buffer->size, buffer->dmabuf.capacity())) {
+        ALOGE("Input range (%zu, %zu) exceeds the linear block capacity", buffer->offset,
+              buffer->size);
+        onError();
+        return;
+    }
+
     // Buffer standalone Annex-B CSD (SPS/PPS/VPS) and prepend it to the first
     // VCL access unit; Iris1/VPU5 rejects CSD-only ETBs.
     if (!mIsSecure && buffer->codecConfig &&
         (mCodec == VideoCodec::H264 || mCodec == VideoCodec::HEVC)) {
         C2ReadView view = buffer->dmabuf.map().get();
-        if (view.error() == C2_OK && view.data()) {
-            const size_t copyLen =
-                    std::min(buffer->size, static_cast<size_t>(view.capacity()));
-            if (mCsdConsumed) {
-                mSavedCsd.clear();
-                mCsdConsumed = false;
-            }
-            mSavedCsd.insert(mSavedCsd.end(), view.data(), view.data() + copyLen);
-            mPendingCsd.insert(mPendingCsd.end(), view.data(), view.data() + copyLen);
-            ALOGI("Buffered %zu bytes CSD (total %zu bytes)", copyLen, mPendingCsd.size());
+        if (view.error() != C2_OK || !view.data() || view.capacity() < buffer->size) {
+            ALOGE("Cannot read complete CSD (%zu bytes)", buffer->size);
+            onError();
+            return;
         }
+        if (mCsdConsumed) {
+            mSavedCsd.clear();
+            mCsdConsumed = false;
+        }
+        mSavedCsd.insert(mSavedCsd.end(), view.data(), view.data() + buffer->size);
+        mPendingCsd.insert(mPendingCsd.end(), view.data(), view.data() + buffer->size);
+        ALOGI("Buffered %zu bytes CSD (total %zu bytes)", buffer->size, mPendingCsd.size());
         mTaskRunner->PostTask(
                 FROM_HERE,
                 ::base::BindOnce(std::move(decodeCb), VideoDecoder::DecodeStatus::kOk));
@@ -661,72 +673,57 @@ void V4L2Decoder::pumpDecodeRequest() {
         const int32_t bitstreamId = request.buffer->id;
         ALOGV("QBUF to input queue, bitstreadId=%d", bitstreamId);
         inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
-        size_t planeSize = inputBuffer->getPlaneSize(0);
+        const size_t planeSize = inputBuffer->getPlaneSize(0);
+        size_t offset = request.buffer->offset;
+        size_t size = request.buffer->size;
+        const bool needsRebase = !decoder::rangeFits(offset, size, planeSize);
+        if (size > planeSize || (needsRebase && mIsSecure)) {
+            ALOGE("Input range (%zu, %zu) cannot be queued in plane of size %zu", offset, size,
+                  planeSize);
+            onError();
+            return;
+        }
 
-        int stagingFd = -1;
-        if (!mPendingCsd.empty() && !mIsSecure) {
+        // A valid subrange of a large client block can start beyond the V4L2
+        // plane. map() already applies the block offset. Reuse the CSD staging
+        // path to move the payload to byte zero, without mapping protected data.
+        ::base::ScopedFD stagingFd;
+        if (!mIsSecure && (needsRebase || !mPendingCsd.empty())) {
             C2ReadView view = request.buffer->dmabuf.map().get();
-            if (view.error() == C2_OK && view.data()) {
-                const size_t frameLen =
-                        std::min(request.buffer->size, static_cast<size_t>(view.capacity()));
-                if (hasInbandParameterSet(view.data(), frameLen, mCodec)) {
-                    ALOGI("First AU already has in-band SPS; dropping %zu bytes buffered CSD",
-                          mPendingCsd.size());
-                    mPendingCsd.clear();
-                    mCsdConsumed = true;
-                } else {
-                    const size_t totalSize = mPendingCsd.size() + frameLen;
-                    if (totalSize > planeSize) {
-                        ALOGE("CSD+AU size (%zu) exceeds input planeSize (%zu)", totalSize,
-                              planeSize);
-                        onError();
-                        return;
-                    }
-                    stagingFd = allocCsdStagingDmaBuf(mPendingCsd, view.data(), frameLen,
-                                                      planeSize);
-                    if (stagingFd < 0) {
-                        onError();
-                        return;
-                    }
+            if (view.error() != C2_OK || !view.data() || view.capacity() < size) {
+                ALOGE("Cannot read complete AU (%zu bytes)", size);
+                onError();
+                return;
+            }
+            if (!mPendingCsd.empty() && hasInbandParameterSet(view.data(), size, mCodec)) {
+                ALOGI("First AU already has in-band SPS; dropping %zu bytes buffered CSD",
+                      mPendingCsd.size());
+                mPendingCsd.clear();
+                mCsdConsumed = true;
+            }
+            if (needsRebase || !mPendingCsd.empty()) {
+                stagingFd.reset(allocInputStagingDmaBuf(mPendingCsd, view.data(), size, planeSize));
+                if (!stagingFd.is_valid()) {
+                    onError();
+                    return;
+                }
+                offset = 0;
+                size += mPendingCsd.size();  // Checked before allocation.
+                mLastDmaBufferId[inputBuffer->bufferId()] = 0;
+                if (!mPendingCsd.empty()) {
                     ALOGI("Prepended %zu bytes CSD to bitstreamId=%d (total=%zu)",
-                          mPendingCsd.size(), bitstreamId, totalSize);
-                    inputBuffer->setPlaneDataOffset(0, 0);
-                    inputBuffer->setPlaneBytesUsed(0, totalSize);
-                    // Staging fd will be closed after QBUF; invalidate slot cache.
-                    mLastDmaBufferId[inputBuffer->bufferId()] = 0;
+                          mPendingCsd.size(), bitstreamId, size);
                     mPendingCsd.clear();
                     mCsdConsumed = true;
                 }
             }
         }
 
-        if (stagingFd >= 0) {
-            std::vector<int> fds = {stagingFd};
-            bool queued = std::move(*inputBuffer).queueDMABuf(fds);
-            close(stagingFd);
-            if (!queued) {
-                ALOGE("%s(): Failed to QBUF CSD-prepended input, bitstreamId=%d", __func__,
-                      bitstreamId);
-                onError();
-                return;
-            }
-            mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
-            continue;
-        }
-
-        if (request.buffer->size > planeSize) {
-            ALOGE("The input size (%zu) is not enough, we need %zu", planeSize,
-                  request.buffer->size);
-            onError();
-            return;
-        }
-
-        ALOGV("Set bytes_used=%zu, offset=%zu", request.buffer->offset + request.buffer->size,
-              request.buffer->offset);
-        inputBuffer->setPlaneDataOffset(0, request.buffer->offset);
-        inputBuffer->setPlaneBytesUsed(0, request.buffer->offset + request.buffer->size);
-        std::vector<int> fds;
-        fds.push_back(std::move(request.buffer->dmabuf.handle()->data[0]));
+        ALOGV("Set bytes_used=%zu, offset=%zu", offset + size, offset);
+        inputBuffer->setPlaneDataOffset(0, offset);
+        inputBuffer->setPlaneBytesUsed(0, offset + size);
+        std::vector<int> fds = {stagingFd.is_valid() ? stagingFd.get()
+                                                     : request.buffer->dmabuf.handle()->data[0]};
         if (!std::move(*inputBuffer).queueDMABuf(fds)) {
             ALOGE("%s(): Failed to QBUF to input queue, bitstreamId=%d", __func__, bitstreamId);
             onError();
