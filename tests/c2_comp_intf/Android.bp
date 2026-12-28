@@ -45,3 +45,15 @@ cc_test {
     ldflags: ["-Wl,-Bsymbolic"],
 
 }
+
+cc_test {
+    name: "C2V4L2Vp9ColorAspects_test",
+    vendor: true,
+    defaults: ["libcodec2-impl-defaults"],
+    srcs: ["C2V4L2Vp9ColorAspects_test.cpp"],
+    shared_libs: [
+        "libui",
+        "libv4l2_codec2_common",
+        "libv4l2_codec2_components",
+    ],
+}

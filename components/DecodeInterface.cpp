@@ -424,10 +424,14 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .withSetter(DefaultColorAspectsSetter)
                     .build());
 
+    // We don't parse VP9 color aspects. Leave the coded range unspecified so a container
+    // range takes precedence over the limited-range fallback in MergedColorAspectsSetter.
+    const auto codedRange =
+            mVideoCodec == VideoCodec::VP9 ? C2Color::RANGE_UNSPECIFIED : C2Color::RANGE_LIMITED;
     addParameter(
             DefineParam(mCodedColorAspects, C2_PARAMKEY_VUI_COLOR_ASPECTS)
                     .withDefault(new C2StreamColorAspectsInfo::input(
-                            0u, C2Color::RANGE_LIMITED, C2Color::PRIMARIES_UNSPECIFIED,
+                            0u, codedRange, C2Color::PRIMARIES_UNSPECIFIED,
                             C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED))
                     .withFields(
                             {C2F(mCodedColorAspects, range)
@@ -443,9 +447,8 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .withSetter(DefaultColorAspectsSetter)
                     .build());
 
-    // At this moment v4l2_codec2 support decoding this information only for
-    // unprotected H264 and both protected and unprotected HEVC.
-    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC) {
+    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC ||
+        mVideoCodec == VideoCodec::VP9) {
         addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
                              .withDefault(new C2StreamColorAspectsInfo::output(
                                      0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,

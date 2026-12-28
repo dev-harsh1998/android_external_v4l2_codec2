@@ -113,10 +113,15 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
         return;
     }
 
-    // Get default color aspects on start.
     if (!mIsSecure && *codec == VideoCodec::H264) {
         if (mIntfImpl->queryColorAspects(&mCurrentColorAspects) != C2_OK) return;
         mPendingColorAspectsChange = false;
+    } else if (*codec == VideoCodec::VP9) {
+        // Query the container defaults on the first output. Clear any previous stream's
+        // aspects in case the optional query fails.
+        mCurrentColorAspects.reset();
+        mPendingColorAspectsChangeFrameIndex = 0;
+        mPendingColorAspectsChange = true;
     }
 
     *status = C2_OK;
