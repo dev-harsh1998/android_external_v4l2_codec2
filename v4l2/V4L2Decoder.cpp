@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -33,6 +34,7 @@ struct dma_heap_allocation_data {
 #include <base/bind.h>
 #include <base/files/scoped_file.h>
 #include <base/memory/ptr_util.h>
+#include <base/posix/eintr_wrapper.h>
 #include <log/log.h>
 #include <utils/Trace.h>
 
@@ -64,6 +66,13 @@ bool hasInbandParameterSet(const uint8_t* data, size_t len, std::optional<VideoC
             }
         }
     }
+    return false;
+}
+
+bool syncInput(int fd, uint64_t flags) {
+    struct dma_buf_sync sync = {flags};
+    if (HANDLE_EINTR(ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync)) == 0) return true;
+    ALOGE("Failed to synchronize input DMA buffer: %s", strerror(errno));
     return false;
 }
 
@@ -104,14 +113,23 @@ int allocInputStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* fram
     }
 
     uint8_t* dst = static_cast<uint8_t*>(map);
-    if (!csd.empty()) memcpy(dst, csd.data(), csd.size());
-    memcpy(dst + csd.size(), frameData, frameSize);
+    bool synced = syncInput(dmabufFd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+    if (synced) {
+        if (!csd.empty()) memcpy(dst, csd.data(), csd.size());
+        memcpy(dst + csd.size(), frameData, frameSize);
+        synced = syncInput(dmabufFd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+    }
     munmap(map, allocLen);
+    if (!synced) {
+        close(dmabufFd);
+        return -1;
+    }
     return dmabufFd;
 }
 
 bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
     C2ReadView view = input.map().get();
+    if (view.error() != C2_OK || !view.data() || !view.capacity()) return false;
     const uint8_t* pos = view.data();
     // frame type takes the (2) position in first byte of VP9  uncompressed header
     const uint8_t kVP9FrameTypeMask = 0x4;
@@ -511,9 +529,9 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
         return;
     }
 
-    if (!decoder::rangeFits(buffer->offset, buffer->size, buffer->dmabuf.capacity())) {
-        ALOGE("Input range (%zu, %zu) exceeds the linear block capacity", buffer->offset,
-              buffer->size);
+    if (!buffer->size || !decoder::rangeFits(buffer->offset, buffer->size,
+                                              buffer->dmabuf.capacity())) {
+        ALOGE("Invalid input range (%zu, %zu)", buffer->offset, buffer->size);
         onError();
         return;
     }
@@ -529,11 +547,27 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
             return;
         }
         if (mCsdConsumed) {
+            // A fresh CSD series supersedes the copy re-armed by flush.
+            mPendingCsd.clear();
             mSavedCsd.clear();
             mCsdConsumed = false;
         }
+        if (!decoder::rangeFits(mSavedCsd.size(), buffer->size, mInputBufferSize)) {
+            ALOGE("Accumulated CSD exceeds input plane");
+            onError();
+            return;
+        }
+        const int fd = buffer->dmabuf.handle()->data[0];
+        if (!syncInput(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
+            onError();
+            return;
+        }
         mSavedCsd.insert(mSavedCsd.end(), view.data(), view.data() + buffer->size);
         mPendingCsd.insert(mPendingCsd.end(), view.data(), view.data() + buffer->size);
+        if (!syncInput(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ)) {
+            onError();
+            return;
+        }
         ALOGI("Buffered %zu bytes CSD (total %zu bytes)", buffer->size, mPendingCsd.size());
         mTaskRunner->PostTask(
                 FROM_HERE,
@@ -667,14 +701,20 @@ void V4L2Decoder::pumpDecodeRequest() {
         std::optional<V4L2WritableBufferRef> inputBuffer;
         size_t targetIndex = 0;
 
-        // If there's an existing input buffer for this dma buffer, use it.
-        for (; targetIndex < mNextInputBufferId; targetIndex++) {
-            if (mLastDmaBufferId[targetIndex] == dma_buf_id) {
-                break;
+        // vb2 keeps an import until its slot is reused. Prefer a free staging
+        // slot for out-of-plane inputs before displacing a client import.
+        const auto& next = *mDecodeRequests.front().buffer;
+        if (!decoder::rangeFits(next.offset, next.size, mInputBufferSize)) {
+            for (size_t i = 0; i < mNextInputBufferId && !inputBuffer; ++i) {
+                if (!mLastDmaBufferId[i]) inputBuffer = mInputQueue->getFreeBuffer(i);
             }
         }
 
-        if (targetIndex < kNumInputBuffers) {
+        // If there's an existing input buffer for this dma buffer, use it.
+        for (; !inputBuffer && targetIndex < mNextInputBufferId; targetIndex++) {
+            if (mLastDmaBufferId[targetIndex] == dma_buf_id) break;
+        }
+        if (!inputBuffer && targetIndex < kNumInputBuffers) {
             // If we didn't find a buffer and there is an unused buffer, use that one.
             if (targetIndex == mNextInputBufferId) {
                 mNextInputBufferId++;
@@ -724,18 +764,27 @@ void V4L2Decoder::pumpDecodeRequest() {
                 onError();
                 return;
             }
+            const int fd = request.buffer->dmabuf.handle()->data[0];
+            if (!syncInput(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
+                onError();
+                return;
+            }
             if (!mPendingCsd.empty() && hasInbandParameterSet(view.data(), size, mCodec)) {
                 ALOGI("First AU already has in-band SPS; dropping %zu bytes buffered CSD",
                       mPendingCsd.size());
                 mPendingCsd.clear();
                 mCsdConsumed = true;
             }
-            if (needsRebase || !mPendingCsd.empty()) {
+            const bool stage = needsRebase || !mPendingCsd.empty();
+            if (stage) {
                 stagingFd.reset(allocInputStagingDmaBuf(mPendingCsd, view.data(), size, planeSize));
-                if (!stagingFd.is_valid()) {
-                    onError();
-                    return;
-                }
+            }
+            if (!syncInput(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) ||
+                (stage && !stagingFd.is_valid())) {
+                onError();
+                return;
+            }
+            if (stage) {
                 offset = 0;
                 size += mPendingCsd.size();  // Checked before allocation.
                 mLastDmaBufferId[inputBuffer->bufferId()] = 0;
@@ -824,6 +873,7 @@ void V4L2Decoder::flush() {
     // the driver closed the HFI session on full STREAMOFF.
     if (!mSavedCsd.empty()) {
         mPendingCsd = mSavedCsd;
+        mCsdConsumed = true;
     }
 
     // Streamon both V4L2 queues.

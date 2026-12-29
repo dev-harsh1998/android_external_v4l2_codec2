@@ -47,6 +47,7 @@ int32_t frameIndexToBitstreamId(c2_cntr64_t frameIndex) {
 bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec,
                             C2StreamColorAspectsInfo::input* codedAspects) {
     C2ReadView view = input.map().get();
+    if (view.error() != C2_OK || !view.data() || view.capacity() < input.size()) return false;
     NalParser::ColorAspects aspects;
     std::unique_ptr<NalParser> parser;
     if (codec == VideoCodec::H264) {
@@ -404,14 +405,47 @@ void DecodeComponent::pumpPendingWorks() {
 
         const int32_t bitstreamId = frameIndexToBitstreamId(pendingWork->input.ordinal.frameIndex);
         const bool isCSDWork = pendingWork->input.flags & C2FrameData::FLAG_CODEC_CONFIG;
-        const bool isEmptyWork = pendingWork->input.buffers.front() == nullptr;
         const bool isEOSWork = pendingWork->input.flags & C2FrameData::FLAG_END_OF_STREAM;
+        auto& input = pendingWork->input.buffers.front();
+        const auto rejectInput = [&](c2_status_t status) {
+            pendingWork->result = status;
+            pendingWork->workletsProcessed = 0;
+            input.reset();
+            reportWork(std::move(pendingWork));
+            reportError(status);
+        };
+        if (input) {
+            const auto blocks = input->data().linearBlocks();
+            if (blocks.size() != 1u || (!blocks.front().size() && !isCSDWork && !isEOSWork)) {
+                ALOGE("Invalid linear input for work %d", bitstreamId);
+                rejectInput(C2_BAD_VALUE);
+                return;
+            }
+            if (!blocks.front().size()) {
+                // Treat empty EOS and CSD like their bufferless equivalents.
+                input.reset();
+            } else {
+                // Android's linear map().get() does not wait on the block fence.
+                // Wait before parsing, copying or submitting the block to Iris.
+                constexpr c2_nsecs_t kAcquireTimeoutNs = 100'000'000;
+                const auto status = blocks.front().fence().wait(kAcquireTimeoutNs);
+                if (status != C2_OK) {
+                    ALOGE("Input fence for work %d failed: %d", bitstreamId, status);
+                    rejectInput(status);
+                    return;
+                }
+            }
+        }
+        const bool isEmptyWork = !input;
         const C2Work* work = pendingWork.get();
         ALOGV("Process C2Work bitstreamId=%d isCSDWork=%d, isEmptyWork=%d", bitstreamId, isCSDWork,
               isEmptyWork);
 
-        auto res = mWorksAtDecoder.insert(std::make_pair(bitstreamId, std::move(pendingWork)));
-        ALOGW_IF(!res.second, "We already inserted bitstreamId %d to decoder?", bitstreamId);
+        if (!mWorksAtDecoder.try_emplace(bitstreamId, std::move(pendingWork)).second) {
+            ALOGE("Duplicate bitstreamId %d", bitstreamId);
+            rejectInput(C2_BAD_VALUE);
+            return;
+        }
 
         if (!isEmptyWork) {
             if (isCSDWork) {
