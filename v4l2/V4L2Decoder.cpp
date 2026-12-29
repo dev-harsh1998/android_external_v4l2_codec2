@@ -488,6 +488,7 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     const auto crop = decoder::selectCrop(pix.width, pix.height, before, after, sourceWidth,
                                           sourceHeight);
     mVisibleRect = Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height);
+    mRefreshCropAfterFlush = false;
 
     ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
           toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
@@ -877,6 +878,7 @@ void V4L2Decoder::flush() {
     }
 
     // Streamon both V4L2 queues.
+    mRefreshCropAfterFlush = isOutputStreaming;
     if (!mInputQueue->streamon() || (isOutputStreaming && !mOutputQueue->streamon())) {
         ALOGE("Failed to restart decoder queues during flush");
         onError();
@@ -971,6 +973,18 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         mFrameAtDevice.erase(it);
 
         if (bytesUsed > 0) {
+            // On a compatible restart Iris may resume CAPTURE without a
+            // SOURCE_CHANGE. Only in that case, sample the new stream's
+            // compose rectangle once, after the firmware parsed its headers.
+            if (mRefreshCropAfterFlush) {
+                mRefreshCropAfterFlush = false;
+                const auto crop = getVisibleRect();
+                if (crop && decoder::cropFits(*crop, mCodedSize.width, mCodedSize.height)) {
+                    mVisibleRect = Rect(crop->left, crop->top, crop->left + crop->width,
+                                        crop->top + crop->height);
+                    ALOGI("CAPTURE compose after flush: %s", toString(mVisibleRect).c_str());
+                }
+            }
             ALOGV("Send output frame(bitstreamId=%d) to client", bitstreamId);
             frame->setBitstreamId(bitstreamId);
             frame->setVisibleRect(mVisibleRect);
