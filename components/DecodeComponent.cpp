@@ -404,8 +404,7 @@ void DecodeComponent::pumpPendingWorks() {
         // Do not start another hardware session for pictures already covered
         // by a queued flush. The flush task returns these works in order.
         if (mPendingFlushes.load() != 0) return;
-        std::unique_ptr<C2Work> pendingWork(std::move(mPendingWorks.front()));
-        mPendingWorks.pop();
+        auto& pendingWork = mPendingWorks.front();
 
         const int32_t bitstreamId = frameIndexToBitstreamId(pendingWork->input.ordinal.frameIndex);
         const bool isCSDWork = pendingWork->input.flags & C2FrameData::FLAG_CODEC_CONFIG;
@@ -415,7 +414,9 @@ void DecodeComponent::pumpPendingWorks() {
             pendingWork->result = status;
             pendingWork->workletsProcessed = 0;
             input.reset();
-            reportWork(std::move(pendingWork));
+            auto rejected = std::move(pendingWork);
+            mPendingWorks.pop();
+            reportWork(std::move(rejected));
             reportError(status);
         };
         if (input) {
@@ -433,6 +434,9 @@ void DecodeComponent::pumpPendingWorks() {
                 // Wait before parsing, copying or submitting the block to Iris.
                 constexpr c2_nsecs_t kAcquireTimeoutNs = 100'000'000;
                 const auto status = blocks.front().fence().wait(kAcquireTimeoutNs);
+                // A flush can be posted during the wait. Leave this work at
+                // the front for flushTask, even if its fence timed out.
+                if (mPendingFlushes.load() != 0) return;
                 if (status != C2_OK) {
                     ALOGE("Input fence for work %d failed: %d", bitstreamId, status);
                     rejectInput(status);
@@ -450,6 +454,7 @@ void DecodeComponent::pumpPendingWorks() {
             rejectInput(C2_BAD_VALUE);
             return;
         }
+        mPendingWorks.pop();
 
         if (!isEmptyWork) {
             if (isCSDWork) {

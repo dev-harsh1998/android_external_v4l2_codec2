@@ -25,11 +25,16 @@ public:
                        std::list<std::unique_ptr<C2Work>> works) override {
         done.splice(done.end(), works);
     }
-    void onError_nb(std::weak_ptr<C2Component>, uint32_t error) override { FAIL() << error; }
+    void onError_nb(std::weak_ptr<C2Component>, uint32_t error) override {
+        ASSERT_NE(0u, expectedError);
+        EXPECT_EQ(expectedError, error);
+        expectedError = 0;
+    }
     void onTripped_nb(std::weak_ptr<C2Component>,
                       std::vector<std::shared_ptr<C2SettingResult>>) override { FAIL(); }
 
     std::list<std::unique_ptr<C2Work>> done;
+    uint32_t expectedError = 0;
 };
 
 // Drive the decoder sequence synchronously to exercise both sides of a flush
@@ -162,6 +167,24 @@ TEST(DecoderFlush, SkipHardwareForWorkAlreadyCoveredByAFlush) {
     component->finishOldestDrain();
     ASSERT_EQ(2u, listener->done.size());
     EXPECT_EQ(C2_OK, listener->done.back()->result);
+}
+
+TEST(DecoderFlush, RejectedDuplicateLeavesOriginalForFlush) {
+    ::base::MessageLoop loop;
+    auto listener = std::make_shared<RecordingListener>();
+    auto component = std::make_shared<TestComponent>(loop, listener);
+    component->abortInput(5);
+    listener->expectedError = static_cast<uint32_t>(C2_BAD_VALUE);
+    component->queueEos(5);
+    ASSERT_EQ(0u, listener->expectedError);
+    ASSERT_EQ(1u, listener->done.size());
+    EXPECT_EQ(C2_BAD_VALUE, listener->done.front()->result);
+    EXPECT_EQ(C2FrameData::FLAG_END_OF_STREAM, listener->done.front()->input.flags);
+    component->flushNow();
+    ASSERT_EQ(2u, listener->done.size());
+    EXPECT_EQ(C2_NOT_FOUND, listener->done.back()->result);
+    EXPECT_EQ(C2FrameData::FLAG_CODEC_CONFIG, listener->done.back()->input.flags);
+    EXPECT_TRUE(component->empty());
 }
 
 TEST(DecoderFlush, ConfigEosDoesNotBlockPicturesOrDiscardNextStream) {
