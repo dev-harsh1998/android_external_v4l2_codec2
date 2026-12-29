@@ -122,6 +122,8 @@ protected:
     bool mIsSecure = false;
     // The component state.
     std::atomic<ComponentState> mComponentState{ComponentState::STOPPED};
+    // Flush commands posted by the client but not yet run on the decoder thread.
+    std::atomic<uint32_t> mPendingFlushes{0};
     // Whether we are currently draining the component. This is set when the component is processing
     // the drain request, and unset either after reportEOSWork() (EOS is outputted), or
     // reportAbandonedWorks() (drain is cancelled and works are abandoned).

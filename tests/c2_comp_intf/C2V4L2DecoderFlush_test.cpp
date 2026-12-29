@@ -3,6 +3,7 @@
 #include <v4l2_codec2/components/DecodeComponent.h>
 
 #include <base/message_loop/message_loop.h>
+#include <base/run_loop.h>
 #include <gtest/gtest.h>
 
 namespace android {
@@ -48,7 +49,12 @@ public:
     }
 
     void startTask(c2_status_t*, ::base::WaitableEvent*) override { FAIL(); }
-    using DecodeComponent::flushTask;
+    void flushNow() {
+        ++mPendingFlushes;
+        flushTask();
+    }
+
+    size_t drains() const { return static_cast<DeferredDecoder&>(*mDecoder).completions.size(); }
 
     void queueEos(uint32_t id) {
         auto work = makeWork(id, C2FrameData::FLAG_END_OF_STREAM);
@@ -110,7 +116,7 @@ TEST(DecoderFlush, LateDrainCannotCompleteReusedId) {
     auto component = std::make_shared<TestComponent>(loop, listener);
     component->queueEos(7);
     component->queueEos(8);  // Waiting behind the first drain.
-    component->flushTask();
+    component->flushNow();
     EXPECT_TRUE(component->empty());
     ASSERT_EQ(2u, listener->done.size());
     for (const auto& work : listener->done) EXPECT_EQ(C2_NOT_FOUND, work->result);
@@ -131,12 +137,31 @@ TEST(DecoderFlush, AbortedInputReturnedOnceByFlush) {
     auto component = std::make_shared<TestComponent>(loop, listener);
     component->abortInput(5);
     EXPECT_TRUE(listener->done.empty());
-    component->flushTask();
-    component->flushTask();
+    component->flushNow();
+    component->flushNow();
     EXPECT_TRUE(component->empty());
     ASSERT_EQ(1u, listener->done.size());
     EXPECT_EQ(C2_NOT_FOUND, listener->done.front()->result);
     EXPECT_EQ(0u, listener->done.front()->workletsProcessed);
+}
+
+TEST(DecoderFlush, SkipHardwareForWorkAlreadyCoveredByAFlush) {
+    ::base::MessageLoop loop;
+    auto listener = std::make_shared<RecordingListener>();
+    auto component = std::make_shared<TestComponent>(loop, listener);
+    std::list<std::unique_ptr<C2Work>> flushed;
+    ASSERT_EQ(C2_OK, component->flush_sm(C2Component::FLUSH_COMPONENT, &flushed));
+    component->queueEos(1);  // A queueTask already running ahead of the flush.
+    ASSERT_EQ(C2_OK, component->flush_sm(C2Component::FLUSH_COMPONENT, &flushed));
+    EXPECT_EQ(0u, component->drains());
+    ::base::RunLoop().RunUntilIdle();
+    ASSERT_EQ(1u, listener->done.size());
+    EXPECT_EQ(C2_NOT_FOUND, listener->done.front()->result);
+    component->queueEos(2);
+    ASSERT_EQ(1u, component->drains());
+    component->finishOldestDrain();
+    ASSERT_EQ(2u, listener->done.size());
+    EXPECT_EQ(C2_OK, listener->done.back()->result);
 }
 
 TEST(DecoderFlush, ConfigEosDoesNotBlockPicturesOrDiscardNextStream) {

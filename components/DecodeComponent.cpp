@@ -238,6 +238,7 @@ c2_status_t DecodeComponent::stop() {
     }
 
     mFirstAuColorAspectsChecked = false;
+    mPendingFlushes.store(0);
     mComponentState.store(ComponentState::STOPPED);
     return C2_OK;
 }
@@ -400,6 +401,9 @@ void DecodeComponent::pumpPendingWorks() {
     }
 
     while (!mPendingWorks.empty() && !mIsDraining) {
+        // Do not start another hardware session for pictures already covered
+        // by a queued flush. The flush task returns these works in order.
+        if (mPendingFlushes.load() != 0) return;
         std::unique_ptr<C2Work> pendingWork(std::move(mPendingWorks.front()));
         mPendingWorks.pop();
 
@@ -813,8 +817,12 @@ c2_status_t DecodeComponent::flush_sm(flush_mode_t mode,
         return C2_OMITTED;  // Tunneling is not supported by now
     }
 
-    mDecoderTaskRunner->PostTask(FROM_HERE,
-                                 ::base::BindOnce(&DecodeComponent::flushTask, mWeakThis));
+    ++mPendingFlushes;
+    if (!mDecoderTaskRunner->PostTask(FROM_HERE,
+                                      ::base::BindOnce(&DecodeComponent::flushTask, mWeakThis))) {
+        --mPendingFlushes;
+        return C2_BAD_STATE;
+    }
     return C2_OK;
 }
 
@@ -823,6 +831,7 @@ void DecodeComponent::flushTask() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
+    --mPendingFlushes;
     if (mDecoder) mDecoder->flush();
     // A failed STREAMOFF must not transfer ownership of a live input back
     // to the client. Close the device first if flushing raised an error.
