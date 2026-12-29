@@ -198,33 +198,34 @@ V4L2Decoder::~V4L2Decoder() {
     closeDevice();
 }
 
-void V4L2Decoder::closeDevice() {
+bool V4L2Decoder::closeDevice() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     mWeakThisFactory.InvalidateWeakPtrs();
     // Stop polling before STREAMOFF, but keep the frame pool alive until the
     // queues have stopped: freeing IGBA buffers while the client still owns
     // them crashes the client bufferpool during teardown.
-    if (mDevice) {
-        mDevice->stopPolling();
-    }
+    const bool pollStopped = !mDevice || mDevice->stopPolling();
+    const auto stopQueue = [](const scoped_refptr<V4L2Queue>& queue) {
+        if (!queue) return true;
+        if ((queue->isStreaming() || queue->queuedBuffersCount()) && !queue->streamoff()) {
+            return false;
+        }
+        return queue->deallocateBuffers();
+    };
     // Streamoff OUTPUT first so Iris1 issues HFI_FLUSH_ALL before CAPTURE
     // triggers SESSION_STOP + RELEASE_RESOURCES + SESSION_END.
-    if (mInputQueue) {
-        mInputQueue->streamoff();
-        mInputQueue->deallocateBuffers();
-        mInputQueue = nullptr;
+    const bool inputStopped = stopQueue(mInputQueue);
+    const bool outputStopped = stopQueue(mOutputQueue);
+    const bool stopped = pollStopped && inputStopped && outputStopped;
+    if (!stopped) {
+        ALOGE("Decoder shutdown failed; closing the device before releasing frames");
+        mDevice->abortQueues();
     }
-    if (mOutputQueue) {
-        mOutputQueue->streamoff();
-        // The VPU may still be writing in-flight capture buffers until
-        // STREAMOFF completes; return frame handles only after that.
-        mFrameAtDevice.clear();
-        mOutputQueue->deallocateBuffers();
-        mOutputQueue = nullptr;
-    } else {
-        mFrameAtDevice.clear();
-    }
+    mInputQueue = nullptr;
+    mOutputQueue = nullptr;
+    mDevice = nullptr;
+    mFrameAtDevice.clear();
     mReuseFrameQueue = {};
     mBlockIdToV4L2Id.clear();
     mVideoFramePool.reset();
@@ -232,12 +233,8 @@ void V4L2Decoder::closeDevice() {
     mPendingDRC = false;
     mRefreshCropAfterFlush = false;
     mDeliveredFrame = false;
-    if (mDevice) {
-        mDevice = nullptr;
-    }
-    if (mInitialEosBuffer) {
-        mInitialEosBuffer = nullptr;
-    }
+    mInitialEosBuffer = nullptr;
+    return stopped;
 }
 
 bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
@@ -448,12 +445,8 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     // the compose rectangle. Never carry a crop across source-change events.
     const auto& original = format->fmt.pix_mp;
     auto before = getVisibleRect();
-    if (mOutputQueue->isStreaming()) {
-        mOutputQueue->streamoff();
-    }
-    if (mOutputQueue->allocatedBuffersCount() > 0) {
-        mOutputQueue->deallocateBuffers();
-    }
+    if (mOutputQueue->isStreaming() && !mOutputQueue->streamoff()) return false;
+    if (mOutputQueue->allocatedBuffersCount() && !mOutputQueue->deallocateBuffers()) return false;
 
     const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
     if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
@@ -875,15 +868,17 @@ void V4L2Decoder::flush() {
     // frame fetches, and defers CAPTURE until the new stream has headers.
     if (!mDeliveredFrame) {
         ALOGI("Reopening decoder after flush before first picture");
-        closeDevice();
-        if (!openDevice()) onError();
+        if (!closeDevice() || !openDevice()) onError();
         return;
     }
     mDeliveredFrame = false;
 
     // Streamoff both V4L2 queues to drop input and output buffers.
     const bool isOutputStreaming = mOutputQueue->isStreaming();
-    mDevice->stopPolling();
+    if (!mDevice->stopPolling()) {
+        onError();
+        return;
+    }
     // Stop OUTPUT before CAPTURE so Iris1 runs HFI_FLUSH_ALL before teardown.
     const bool inputStopped = mInputQueue->streamoff();
     const bool outputStopped = !isOutputStreaming || mOutputQueue->streamoff();

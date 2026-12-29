@@ -340,6 +340,7 @@ private:
 
     V4L2Queue(scoped_refptr<V4L2Device> dev, enum v4l2_buf_type type,
               ::base::OnceClosure destroyCb);
+    friend class V4L2Device;
     friend class V4L2QueueFactory;
     friend class V4L2BufferRefBase;
     friend class ::base::RefCountedThreadSafe<V4L2Queue>;
@@ -487,6 +488,9 @@ public:
     // Stop polling this V4L2Device if polling was active. No new events will be posted after this
     // method has returned.
     bool stopPolling();
+    // Terminal recovery for failed queue shutdown. Keep imported DMA-BUFs
+    // alive until this returns, then destroy the queues and device.
+    void abortQueues();
     // Schedule a polling event if polling is enabled. This method is intended to be called from
     // V4L2Queue, clients should not need to call it directly.
     void schedulePoll();

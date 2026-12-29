@@ -77,7 +77,7 @@ private:
                const ui::Size& initialSize, const size_t minNumOutputBuffers,
                GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb, bool isSecure);
     bool openDevice();
-    void closeDevice();
+    bool closeDevice();
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     // Sets minimal resolution and allocates minimal amount of output buffers for

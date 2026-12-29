@@ -869,7 +869,8 @@ bool V4L2Queue::deallocateBuffers() {
         return false;
     }
 
-    if (mBuffers.size() == 0) return true;
+    // QUERYBUF can fail on the very first slot after a successful REQBUFS.
+    if (mBuffers.empty() && !mFreeBuffers) return true;
 
     mWeakThisFactory.InvalidateWeakPtrs();
     mBuffers.clear();
@@ -2504,6 +2505,23 @@ bool V4L2Device::stopPolling() {
     DCHECK_CALLED_ON_VALID_SEQUENCE(mClientSequenceChecker);
 
     return !mDevicePoller || mDevicePoller->stopPolling();
+}
+
+void V4L2Device::abortQueues() {
+    DCHECK_CALLED_ON_VALID_SEQUENCE(mClientSequenceChecker);
+    // Failed STREAMOFF leaves buffer ownership with the driver. Close the
+    // session before discarding queue bookkeeping. The queue destructors
+    // must not retry ioctls against the closed descriptor.
+    mDevicePoller.reset();
+    closeDevice();
+    for (const auto& entry : mQueues) {
+        auto* queue = entry.second;
+        queue->mWeakThisFactory.InvalidateWeakPtrs();
+        queue->mIsStreaming = false;
+        queue->mQueuedBuffers.clear();
+        queue->mFreeBuffers = nullptr;
+        queue->mBuffers.clear();
+    }
 }
 
 void V4L2Device::schedulePoll() {
