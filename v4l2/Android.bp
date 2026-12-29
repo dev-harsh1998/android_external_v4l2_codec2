@@ -56,8 +56,9 @@ cc_library {
     ],
 }
 
-cc_test_host {
+cc_test {
     name: "v4l2_codec2_decoder_buffer_test",
+    host_supported: true,
     srcs: ["tests/DecoderBufferUtilsTest.cpp"],
     target: {
         darwin: { enabled: false },

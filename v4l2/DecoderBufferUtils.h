@@ -24,16 +24,19 @@ constexpr bool rangeFits(size_t offset, size_t size, size_t capacity) {
 }
 
 inline bool cropFits(const v4l2_rect& r, uint32_t width, uint32_t height) {
-    return r.left >= 0 && r.top >= 0 && r.width && r.height &&
+    return r.left >= 0 && r.top >= 0 && validDimensions(r.width, r.height) &&
            rangeFits(r.left, r.width, width) && rangeFits(r.top, r.height, height);
 }
 
+// Older Linux host sysroots use signed extents; Android uses unsigned ones.
+using CropExtent = decltype(v4l2_rect::width);
+
 // On source change Iris may replace the firmware crop with the coded OUTPUT
 // size. That size can itself be smaller than the aligned CAPTURE allocation.
-inline v4l2_rect selectCrop(uint32_t width, uint32_t height,
+inline v4l2_rect selectCrop(CropExtent width, CropExtent height,
                             const std::optional<v4l2_rect>& before,
                             const std::optional<v4l2_rect>& after,
-                            uint32_t sourceWidth, uint32_t sourceHeight) {
+                            CropExtent sourceWidth, CropExtent sourceHeight) {
     const v4l2_rect full = {0, 0, width, height};
     const bool haveBefore = before && cropFits(*before, width, height);
     if (!after || !cropFits(*after, width, height)) {

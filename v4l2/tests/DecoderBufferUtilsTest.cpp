@@ -69,9 +69,10 @@ TEST(DecoderBufferUtils, PreferSpecificPostFormatCropAndKeepOrigin) {
 }
 
 TEST(DecoderBufferUtils, IgnoreBadSelectionsAndUseNegotiatedFallback) {
+    constexpr auto invalid = static_cast<CropExtent>(UINT32_MAX);
     for (const v4l2_rect crop : {v4l2_rect{-1, 0, 640, 360}, {0, -2, 640, 360},
                                  {0, 0, 0, 360}, {0, 0, 640, 0}, {2, 0, 640, 360},
-                                 {0, 0, UINT32_MAX, 360}, {0, INT32_MAX, 640, UINT32_MAX}}) {
+                                 {0, 0, invalid, 360}, {0, INT32_MAX, 640, invalid}}) {
         EXPECT_FALSE(cropFits(crop, 640, 384));
         const auto chosen = selectCrop(640, 384, crop, crop, 0, 0);
         EXPECT_EQ(0, chosen.left);
