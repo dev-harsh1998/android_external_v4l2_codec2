@@ -82,6 +82,7 @@ C2R DecodeInterface::DefaultColorAspectsSetter(bool /* mayBlock */, C2P<T>& def)
 }
 
 // static
+template <bool useSizeDefaults>
 C2R DecodeInterface::MergedColorAspectsSetter(
         bool /* mayBlock */, C2P<C2StreamColorAspectsInfo::output>& merged,
         const C2P<C2StreamColorAspectsTuning::output>& def,
@@ -97,8 +98,8 @@ C2R DecodeInterface::MergedColorAspectsSetter(
     C2Color::matrix_t matrix =
             coded.v.matrix == MATRIX_UNSPECIFIED ? def.v.matrix : coded.v.matrix;
 
-    if (range == RANGE_UNSPECIFIED || primaries == PRIMARIES_UNSPECIFIED ||
-        transfer == TRANSFER_UNSPECIFIED || matrix == MATRIX_UNSPECIFIED) {
+    if (useSizeDefaults && (range == RANGE_UNSPECIFIED || primaries == PRIMARIES_UNSPECIFIED ||
+                            transfer == TRANSFER_UNSPECIFIED || matrix == MATRIX_UNSPECIFIED)) {
         // Match Android ColorUtils::setDefaultCodecColorAspectsIfNeeded() for any fields
         // still unspecified, so HAL and framework agree on untagged streams.
         const uint32_t width = pictureSize.v.width;
@@ -449,6 +450,10 @@ DecodeInterface::DecodeInterface(const std::string& name,
 
     if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC ||
         mVideoCodec == VideoCodec::VP9) {
+        // VP9 adaptive playback can change the visible size without reconfiguring
+        // mSize. Leave unknown fields for CCodec to default from the current crop.
+        const auto merge = mVideoCodec == VideoCodec::VP9 ? MergedColorAspectsSetter<false>
+                                                         : MergedColorAspectsSetter<true>;
         addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
                              .withDefault(new C2StreamColorAspectsInfo::output(
                                      0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,
@@ -465,8 +470,7 @@ DecodeInterface::DecodeInterface(const std::string& name,
                                           C2F(mColorAspects, matrix)
                                                   .inRange(C2Color::MATRIX_UNSPECIFIED,
                                                            C2Color::MATRIX_OTHER)})
-                             .withSetter(MergedColorAspectsSetter, mDefaultColorAspects,
-                                         mCodedColorAspects, mSize)
+                             .withSetter(merge, mDefaultColorAspects, mCodedColorAspects, mSize)
                              .build());
     }
 }

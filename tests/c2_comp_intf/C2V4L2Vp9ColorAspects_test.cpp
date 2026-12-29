@@ -10,7 +10,7 @@
 namespace android {
 namespace {
 
-TEST(Vp9DecodeInterfaceTest, ContainerColorAspectsAndSizeFallback) {
+TEST(Vp9DecodeInterfaceTest, ContainerColorAspectsAndAdaptivePlayback) {
     SupportedCapabilities caps{};
     caps.codec = VideoCodec::VP9;
     caps.supportedProfiles.push_back(
@@ -45,14 +45,13 @@ TEST(Vp9DecodeInterfaceTest, ContainerColorAspectsAndSizeFallback) {
 
     C2StreamColorAspectsTuning::output defaults(0u);
     defaults.range = C2Color::RANGE_FULL;
-    check({&defaults}, {C2Color::RANGE_FULL, C2Color::PRIMARIES_BT601_525, C2Color::TRANSFER_170M,
-                        C2Color::MATRIX_BT601});
+    check({&defaults}, {C2Color::RANGE_FULL, C2Color::PRIMARIES_UNSPECIFIED,
+                        C2Color::TRANSFER_UNSPECIFIED, C2Color::MATRIX_UNSPECIFIED});
+    // Never cache an SD fallback on a stream which may subsequently change to HD.
     defaults.range = C2Color::RANGE_UNSPECIFIED;
-    check({&defaults}, {C2Color::RANGE_LIMITED, C2Color::PRIMARIES_BT601_525,
-                        C2Color::TRANSFER_170M, C2Color::MATRIX_BT601});
+    check({&defaults}, {});
     C2StreamPictureSizeInfo::output hd(0u, 1280, 720);
-    check({&hd}, {C2Color::RANGE_LIMITED, C2Color::PRIMARIES_BT709, C2Color::TRANSFER_170M,
-                  C2Color::MATRIX_BT709});
+    check({&hd}, {});
 }
 
 }  // namespace

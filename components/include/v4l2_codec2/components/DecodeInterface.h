@@ -49,6 +49,7 @@ private:
     template <typename T>
     static C2R DefaultColorAspectsSetter(bool mayBlock, C2P<T>& def);
 
+    template <bool useSizeDefaults>
     static C2R MergedColorAspectsSetter(
             bool mayBlock, C2P<C2StreamColorAspectsInfo::output>& merged,
             const C2P<C2StreamColorAspectsTuning::output>& def,
