@@ -71,6 +71,24 @@ public:
         onDecodeDone(id, VideoDecoder::DecodeStatus::kAborted);
     }
 
+    void queueConfigEos(uint32_t id) {
+        // A previous input without a picture is still waiting at drain time.
+        auto previous = makeWork(id - 1, static_cast<C2FrameData::flags_t>(0));
+        previous->input.buffers.emplace_back(nullptr);
+        mWorksAtDecoder.emplace(id - 1, std::move(previous));
+        auto work = makeWork(id, static_cast<C2FrameData::flags_t>(
+                                         C2FrameData::FLAG_CODEC_CONFIG |
+                                         C2FrameData::FLAG_END_OF_STREAM));
+        work->input.buffers.emplace_back(nullptr);
+        mWorksAtDecoder.emplace(id, std::move(work));
+        onDecodeDone(id, VideoDecoder::DecodeStatus::kOk);
+        EXPECT_TRUE(mOutputBitstreamIds.empty());
+        mIsDraining = true;
+    }
+
+    using DecodeComponent::onDrainDone;
+    using DecodeComponent::pumpPendingWorks;
+
     bool empty() const {
         return mWorksAtDecoder.empty() && mPendingWorks.empty() && mOutputBitstreamIds.empty() &&
                !mIsDraining;
@@ -118,6 +136,26 @@ TEST(DecoderFlush, AbortedInputReturnedOnceByFlush) {
     EXPECT_TRUE(component->empty());
     ASSERT_EQ(1u, listener->done.size());
     EXPECT_EQ(C2_NOT_FOUND, listener->done.front()->result);
+    EXPECT_EQ(0u, listener->done.front()->workletsProcessed);
+}
+
+TEST(DecoderFlush, ConfigEosDoesNotBlockPicturesOrDiscardNextStream) {
+    ::base::MessageLoop loop;
+    auto listener = std::make_shared<RecordingListener>();
+    auto component = std::make_shared<TestComponent>(loop, listener);
+    component->queueConfigEos(5);
+    component->queueEos(6);
+    component->onDrainDone(VideoDecoder::DecodeStatus::kOk);
+    ASSERT_EQ(2u, listener->done.size());
+    EXPECT_EQ(C2_NOT_FOUND, listener->done.front()->result);
+    EXPECT_EQ(C2_OK, listener->done.back()->result);
+    EXPECT_EQ(5u, listener->done.back()->input.ordinal.frameIndex.peeku());
+    component->pumpPendingWorks();
+    component->finishOldestDrain();
+    ASSERT_EQ(3u, listener->done.size());
+    EXPECT_EQ(C2_OK, listener->done.back()->result);
+    EXPECT_EQ(6u, listener->done.back()->input.ordinal.frameIndex.peeku());
+    EXPECT_TRUE(component->empty());
 }
 
 }  // namespace

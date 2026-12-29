@@ -620,8 +620,10 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
 
         // CSD Work doesn't have output buffer, the corresponding onOutputFrameReady() won't be
         // called. Push the bitstreamId here.
-        if (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG)
+        if ((work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) &&
+            !(work->input.flags & C2FrameData::FLAG_END_OF_STREAM)) {
             mOutputBitstreamIds.push(bitstreamId);
+        }
 
         pumpReportWork();
         return;
