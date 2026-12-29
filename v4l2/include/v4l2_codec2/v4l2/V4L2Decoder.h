@@ -76,6 +76,8 @@ private:
     bool start(const VideoCodec& codec, const size_t inputBufferSize,
                const ui::Size& initialSize, const size_t minNumOutputBuffers,
                GetPoolCB getPoolCb, OutputCB outputCb, ErrorCB errorCb, bool isSecure);
+    bool openDevice();
+    void closeDevice();
     bool setupInputFormat(const uint32_t inputPixelFormat, const size_t inputBufferSize);
 
     // Sets minimal resolution and allocates minimal amount of output buffers for
@@ -113,6 +115,7 @@ private:
 
     scoped_refptr<V4L2Device> mDevice;
     scoped_refptr<V4L2Queue> mInputQueue;
+    size_t mRequestedInputSize = 0;
     // Input buffer size required by the driver.
     size_t mInputBufferSize = 0;
     scoped_refptr<V4L2Queue> mOutputQueue;
@@ -153,6 +156,7 @@ private:
     ui::Size mCodedSize;
     Rect mVisibleRect;
     bool mRefreshCropAfterFlush = false;
+    bool mDeliveredFrame = false;
 
     // Currently enqueued frame at the deocder device, mapped using V4L2 buffer ID.
     std::map<size_t, std::unique_ptr<VideoFrame>> mFrameAtDevice;

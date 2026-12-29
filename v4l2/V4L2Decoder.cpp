@@ -191,12 +191,14 @@ V4L2Decoder::V4L2Decoder(uint32_t debugStreamId,
                          scoped_refptr<::base::SequencedTaskRunner> taskRunner)
       : mDebugStreamId(debugStreamId), mTaskRunner(std::move(taskRunner)) {
     ALOGV("%s()", __func__);
-
-    mWeakThis = mWeakThisFactory.GetWeakPtr();
 }
 
 V4L2Decoder::~V4L2Decoder() {
     ALOGV("%s()", __func__);
+    closeDevice();
+}
+
+void V4L2Decoder::closeDevice() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     mWeakThisFactory.InvalidateWeakPtrs();
@@ -206,10 +208,6 @@ V4L2Decoder::~V4L2Decoder() {
     if (mDevice) {
         mDevice->stopPolling();
     }
-    mPendingCsd.clear();
-    mSavedCsd.clear();
-    mCsdConsumed = false;
-
     // Streamoff OUTPUT first so Iris1 issues HFI_FLUSH_ALL before CAPTURE
     // triggers SESSION_STOP + RELEASE_RESOURCES + SESSION_END.
     if (mInputQueue) {
@@ -227,7 +225,13 @@ V4L2Decoder::~V4L2Decoder() {
     } else {
         mFrameAtDevice.clear();
     }
+    mReuseFrameQueue = {};
+    mBlockIdToV4L2Id.clear();
     mVideoFramePool.reset();
+    mNextInputBufferId = 0;
+    mPendingDRC = false;
+    mRefreshCropAfterFlush = false;
+    mDeliveredFrame = false;
     if (mDevice) {
         mDevice = nullptr;
     }
@@ -255,17 +259,22 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     mErrorCb = std::move(errorCb);
     mCodec = codec;
     mIsSecure = isSecure;
+    mRequestedInputSize = inputBufferSize;
+    return openDevice();
+}
 
+bool V4L2Decoder::openDevice() {
     if (mState == State::Error) {
         ALOGE("Ignore due to error state.");
         return false;
     }
 
+    mWeakThis = mWeakThisFactory.GetWeakPtr();
     mDevice = V4L2Device::create(mDebugStreamId);
 
-    const uint32_t inputPixelFormat = V4L2Device::videoCodecToPixFmt(codec);
+    const uint32_t inputPixelFormat = V4L2Device::videoCodecToPixFmt(mCodec);
     if (!mDevice->open(V4L2Device::Type::kDecoder, inputPixelFormat)) {
-        ALOGE("Failed to open device for %s", VideoCodecToString(codec));
+        ALOGE("Failed to open device for %s", VideoCodecToString(mCodec));
         return false;
     }
 
@@ -295,7 +304,7 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
         ALOGE("Failed to create V4L2 queue.");
         return false;
     }
-    if (!setupInputFormat(inputPixelFormat, inputBufferSize)) {
+    if (!setupInputFormat(inputPixelFormat, mRequestedInputSize)) {
         ALOGE("Failed to setup input format.");
         return false;
     }
@@ -835,6 +844,9 @@ void V4L2Decoder::flush() {
     }
 
     if (mState == State::Idle) {
+        // A flush can arrive after standalone CSD but before the first AU.
+        // Retain it for replay, replacing it on a fresh configuration.
+        if (!mPendingCsd.empty()) mCsdConsumed = true;
         ALOGV("Nothing need to flush, ignore.");
         return;
     }
@@ -851,6 +863,23 @@ void V4L2Decoder::flush() {
     if (mDrainCb) {
         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
     }
+
+    // Replay saved parameter sets unless the client supplies fresh CSD.
+    if (!mSavedCsd.empty()) {
+        mPendingCsd = mSavedCsd;
+        mCsdConsumed = true;
+    }
+
+    // A flush during startup can race the first source-change event and
+    // CAPTURE setup. Reopening discards that session's events and posted
+    // frame fetches, and defers CAPTURE until the new stream has headers.
+    if (!mDeliveredFrame) {
+        ALOGI("Reopening decoder after flush before first picture");
+        closeDevice();
+        if (!openDevice()) onError();
+        return;
+    }
+    mDeliveredFrame = false;
 
     // Streamoff both V4L2 queues to drop input and output buffers.
     const bool isOutputStreaming = mOutputQueue->isStreaming();
@@ -878,13 +907,6 @@ void V4L2Decoder::flush() {
         mReuseFrameQueue.push(std::make_pair(blockId, std::move(frame)));
     }
     mFrameAtDevice.clear();
-
-    // Re-arm saved Annex-B CSD (SPS/PPS/VPS) for the first post-seek AU in case
-    // the driver closed the HFI session on full STREAMOFF.
-    if (!mSavedCsd.empty()) {
-        mPendingCsd = mSavedCsd;
-        mCsdConsumed = true;
-    }
 
     // Streamon both V4L2 queues.
     mRefreshCropAfterFlush = isOutputStreaming;
@@ -982,6 +1004,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         mFrameAtDevice.erase(it);
 
         if (bytesUsed > 0) {
+            mDeliveredFrame = true;
             // On a compatible restart Iris may resume CAPTURE without a
             // SOURCE_CHANGE. Only in that case, sample the new stream's
             // compose rectangle once, after the firmware parsed its headers.
