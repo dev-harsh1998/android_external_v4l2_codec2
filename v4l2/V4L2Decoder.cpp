@@ -76,6 +76,15 @@ bool syncInput(int fd, uint64_t flags) {
     return false;
 }
 
+bool beginInputRead(int fd) {
+    // CCodec may have just filled a still-imported input from the CPU without
+    // cache maintenance. On arm64 a READ start invalidates those cache lines.
+    // First finish the producer's writes, as queueDMABuf does for direct QBUF.
+    return syncInput(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE) &&
+           syncInput(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) &&
+           syncInput(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+}
+
 int allocInputStagingDmaBuf(const std::vector<uint8_t>& csd, const uint8_t* frameData,
                             size_t frameSize, size_t planeSize) {
     if (!decoder::rangeFits(csd.size(), frameSize, planeSize) || planeSize > SIZE_MAX - 4095u) {
@@ -559,7 +568,7 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
             return;
         }
         const int fd = buffer->dmabuf.handle()->data[0];
-        if (!syncInput(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
+        if (!beginInputRead(fd)) {
             onError();
             return;
         }
@@ -766,7 +775,7 @@ void V4L2Decoder::pumpDecodeRequest() {
                 return;
             }
             const int fd = request.buffer->dmabuf.handle()->data[0];
-            if (!syncInput(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ)) {
+            if (!beginInputRead(fd)) {
                 onError();
                 return;
             }
