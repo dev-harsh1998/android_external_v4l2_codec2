@@ -57,3 +57,16 @@ cc_test {
         "libv4l2_codec2_components",
     ],
 }
+
+cc_test {
+    name: "C2V4L2DecoderFlush_test",
+    vendor: true,
+    defaults: ["libcodec2-impl-defaults"],
+    srcs: ["C2V4L2DecoderFlush_test.cpp"],
+    shared_libs: [
+        "libchrome",
+        "libui",
+        "libv4l2_codec2_common",
+        "libv4l2_codec2_components",
+    ],
+}
