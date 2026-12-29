@@ -797,8 +797,13 @@ void V4L2Decoder::flush() {
     const bool isOutputStreaming = mOutputQueue->isStreaming();
     mDevice->stopPolling();
     // Stop OUTPUT before CAPTURE so Iris1 runs HFI_FLUSH_ALL before teardown.
-    mInputQueue->streamoff();
-    mOutputQueue->streamoff();
+    const bool inputStopped = mInputQueue->streamoff();
+    const bool outputStopped = !isOutputStreaming || mOutputQueue->streamoff();
+    if (!inputStopped || !outputStopped) {
+        ALOGE("Failed to stop decoder queues during flush");
+        onError();
+        return;
+    }
 
     // Extract currently enqueued output picture buffers to be queued later first.
     // See b/270003218 and b/297228544.
@@ -822,9 +827,10 @@ void V4L2Decoder::flush() {
     }
 
     // Streamon both V4L2 queues.
-    mInputQueue->streamon();
-    if (isOutputStreaming) {
-        mOutputQueue->streamon();
+    if (!mInputQueue->streamon() || (isOutputStreaming && !mOutputQueue->streamon())) {
+        ALOGE("Failed to restart decoder queues during flush");
+        onError();
+        return;
     }
 
     // If there is no free buffer at mOutputQueue, tryFetchVideoFrame() should be triggerred after

@@ -246,10 +246,10 @@ void DecodeComponent::stopTask() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
+    // Finish STREAMOFF before returning client input buffers.
+    releaseTask();
     reportAbandonedWorks();
     mIsDraining = false;
-
-    releaseTask();
 }
 
 c2_status_t DecodeComponent::reset() {
@@ -442,7 +442,9 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         // https://www.webmproject.org/docs/container/#vp9-codec-feature-metadata-codecprivate.
         // The most of its content (profile, level, bit depth and chroma subsampling)
         // can be extracted directly from VP9 bitstream. Ignore CSD if it was passed.
-        reportWorkIfFinished(bitstreamId);
+        // Release the ignored CSD input before testing completion. Otherwise
+        // it remains in mWorksAtDecoder until the next drain or flush.
+        onDecodeDone(bitstreamId, VideoDecoder::DecodeStatus::kOk);
         return;
     } else if ((!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) ||
                mIntfImpl->getVideoCodec() == VideoCodec::HEVC) {
@@ -562,7 +564,10 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
     auto it = mWorksAtDecoder.find(bitstreamId);
-    ALOG_ASSERT(it != mWorksAtDecoder.end());
+    if (it == mWorksAtDecoder.end()) {
+        ALOGW("Ignoring completion for abandoned input %d", bitstreamId);
+        return;
+    }
     C2Work* work = it->second.get();
 
     switch (status) {
@@ -730,11 +735,10 @@ bool DecodeComponent::reportEOSWork() {
                   kv.second->input.ordinal.frameIndex.peekull(),
                   kv.second->input.ordinal.timestamp.peekull());
         }
-        reportAbandonedWorks();
-    } else {
-        // An EOS work carrying a final picture also queued its ID for display.
-        mOutputBitstreamIds = {};
     }
+    // Retire old completions and the final picture's ID, keeping any work
+    // queued for the next stream while this drain was pending.
+    reportAbandonedWorks(/*includePending=*/false);
 
     return reportWork(std::move(eosWork));
 }
@@ -783,14 +787,17 @@ void DecodeComponent::flushTask() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
-    mDecoder->flush();
+    if (mDecoder) mDecoder->flush();
+    // A failed STREAMOFF must not transfer ownership of a live input back
+    // to the client. Close the device first if flushing raised an error.
+    if (mComponentState.load() == ComponentState::ERROR) mDecoder.reset();
     reportAbandonedWorks();
 
     // Pending EOS work will be abandoned here due to component flush if any.
     mIsDraining = false;
 }
 
-void DecodeComponent::reportAbandonedWorks() {
+void DecodeComponent::reportAbandonedWorks(bool includePending) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
@@ -799,7 +806,7 @@ void DecodeComponent::reportAbandonedWorks() {
     mWorkCallbacks.InvalidateWeakPtrs();
     mOutputBitstreamIds = {};
     std::list<std::unique_ptr<C2Work>> abandonedWorks;
-    while (!mPendingWorks.empty()) {
+    while (includePending && !mPendingWorks.empty()) {
         abandonedWorks.emplace_back(std::move(mPendingWorks.front()));
         mPendingWorks.pop();
     }
@@ -811,6 +818,7 @@ void DecodeComponent::reportAbandonedWorks() {
     for (auto& work : abandonedWorks) {
         // TODO: correlate the definition of flushed work result to framework.
         work->result = C2_NOT_FOUND;
+        work->workletsProcessed = 0;
         // When the work is abandoned, buffer in input.buffers shall reset by component.
         if (!work->input.buffers.empty()) {
             work->input.buffers.front().reset();

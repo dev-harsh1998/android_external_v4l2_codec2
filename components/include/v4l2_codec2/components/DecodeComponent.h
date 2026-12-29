@@ -93,7 +93,7 @@ protected:
     // Report finished work.
     bool reportWorkIfFinished(int32_t bitstreamId);
     bool reportEOSWork();
-    void reportAbandonedWorks();
+    void reportAbandonedWorks(bool includePending = true);
     bool reportWork(std::unique_ptr<C2Work> work);
     // Report error when any error occurs.
     void reportError(c2_status_t error);
