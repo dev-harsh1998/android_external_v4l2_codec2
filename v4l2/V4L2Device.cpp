@@ -36,6 +36,7 @@
 #include <base/thread_annotations.h>
 #include <utils/Log.h>
 
+#include <v4l2_codec2/common/DecodeLimits.h>
 #include <v4l2_codec2/common/Fourcc.h>
 #include <v4l2_codec2/common/VideoPixelFormat.h>
 
@@ -1614,6 +1615,18 @@ uint32_t V4L2Device::videoCodecToPixFmt(VideoCodec codec) {
     }
 }
 
+bool V4L2Device::supportsNabu8K(uint32_t pixFmt) {
+    if (!decoder::isNabu()) return false;
+    v4l2_capability caps = {};
+    if (ioctl(VIDIOC_QUERYCAP, &caps) != 0 ||
+        strncmp(reinterpret_cast<const char*>(caps.driver), "iris_driver", sizeof(caps.driver))) {
+        return false;
+    }
+    ui::Size min, max;
+    getSupportedResolution(pixFmt, &min, &max);
+    return max.width >= decoder::kMaxWidth && max.height >= decoder::kMaxHeight;
+}
+
 std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
     auto getSupportedLevels = [this](VideoCodec codec, std::vector<C2Config::level_t>* levels) {
         uint32_t queryId = 0;
@@ -1652,19 +1665,21 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
         return true;
     };
 
+    // SM8150 Iris exposes frame sizes but no decoder level menus. Override
+    // only the missing menu fallback on the matching Nabu decoder.
     std::vector<C2Config::level_t> levels;
     switch (pixFmt) {
     case V4L2_PIX_FMT_H264:
     case V4L2_PIX_FMT_H264_SLICE:
         if (!getSupportedLevels(VideoCodec::H264, &levels)) {
-            ALOGW("Driver doesn't support QUERY H264 levels, "
-                  "use default values, 1-5_2");
+            ALOGW("Driver doesn't support QUERY H264 levels, use default values");
             levels = {C2Config::LEVEL_AVC_1,   C2Config::LEVEL_AVC_1B,  C2Config::LEVEL_AVC_1_1,
                       C2Config::LEVEL_AVC_1_2, C2Config::LEVEL_AVC_1_3, C2Config::LEVEL_AVC_2,
                       C2Config::LEVEL_AVC_2_1, C2Config::LEVEL_AVC_2_2, C2Config::LEVEL_AVC_3,
                       C2Config::LEVEL_AVC_3_1, C2Config::LEVEL_AVC_3_2, C2Config::LEVEL_AVC_4,
                       C2Config::LEVEL_AVC_4_1, C2Config::LEVEL_AVC_4_2, C2Config::LEVEL_AVC_5,
                       C2Config::LEVEL_AVC_5_1, C2Config::LEVEL_AVC_5_2};
+            if (supportsNabu8K(pixFmt)) levels.push_back(C2Config::LEVEL_AVC_6);
         }
         break;
     case V4L2_PIX_FMT_VP8:
@@ -1677,10 +1692,14 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
     case V4L2_PIX_FMT_VP9:
     case V4L2_PIX_FMT_VP9_FRAME:
         if (!getSupportedLevels(VideoCodec::VP9, &levels)) {
-            ALOGW("Driver doesn't support QUERY VP9 levels, use default values, 1-5");
+            ALOGW("Driver doesn't support QUERY VP9 levels, use default values");
             levels = {C2Config::LEVEL_VP9_1,   C2Config::LEVEL_VP9_1_1, C2Config::LEVEL_VP9_2,
                       C2Config::LEVEL_VP9_2_1, C2Config::LEVEL_VP9_3,   C2Config::LEVEL_VP9_3_1,
                       C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5};
+            if (supportsNabu8K(pixFmt)) {
+                levels.insert(levels.end(), {C2Config::LEVEL_VP9_5_1, C2Config::LEVEL_VP9_5_2,
+                                             C2Config::LEVEL_VP9_6});
+            }
         }
         break;
     case V4L2_PIX_FMT_HEVC:

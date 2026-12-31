@@ -506,6 +506,9 @@ public:
     // Check whether the V4L2 device has the specified |capabilities|.
     bool hasCapabilities(uint32_t capabilities);
 
+    // Check the opened decoder node before admitting a large Nabu session.
+    bool supportsNabu8K(uint32_t pixFmt);
+
     // Returns identifier used for debugging purposes.
     uint32_t getDebugStreamId() { return mDebugStreamId; }
 

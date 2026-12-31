@@ -31,8 +31,12 @@ public:
     std::optional<VideoCodec> getVideoCodec() const { return mVideoCodec; }
 
     static uint32_t getOutputDelay(VideoCodec codec);
+    uint32_t getConfiguredOutputDelay() const { return mOutputDelay->value; }
+    C2Config::profile_t getProfile() const { return mProfileLevel->profile; }
 
     size_t getInputBufferSize() const;
+    c2_status_t querySupportedValues(std::vector<C2FieldSupportedValuesQuery>& fields,
+                                     c2_blocking_t mayBlock) const;
     ui::Size getSize() const { return ui::Size(mSize->width, mSize->height); }
     c2_status_t queryColorAspects(
             std::shared_ptr<C2StreamColorAspectsInfo::output>* targetColorAspects);
@@ -42,6 +46,8 @@ private:
     static C2R ProfileLevelSetter(bool mayBlock, C2P<C2StreamProfileLevelInfo::input>& info);
     static C2R SizeSetter(bool mayBlock, C2P<C2StreamPictureSizeInfo::output>& videoSize);
     static C2R InputSizeSetter(bool mayBlock, C2P<C2StreamMaxBufferSizeInfo::input>& inputSize);
+    static C2R OutputDelayCalculator(bool mayBlock, C2P<C2PortDelayTuning::output>& delay,
+                                     const C2P<C2StreamPictureSizeInfo::output>& size);
     static C2R MaxInputBufferSizeCalculator(bool mayBlock,
                                             C2P<C2StreamMaxBufferSizeInfo::input>& me,
                                             const C2P<C2StreamPictureSizeInfo::output>& size);

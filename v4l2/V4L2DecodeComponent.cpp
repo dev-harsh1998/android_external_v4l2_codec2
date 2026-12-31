@@ -5,6 +5,7 @@
 //#define LOG_NDEBUG 0
 #define LOG_TAG "V4L2DecodeComponent"
 
+#include <v4l2_codec2/common/DecodeLimits.h>
 #include <v4l2_codec2/v4l2/V4L2DecodeComponent.h>
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
@@ -22,7 +23,7 @@ namespace {
 // input buffers, CCodec may timeout due to waiting for a available output buffer.
 // This function returns the minimum number of output buffers to prevent the buffers from being
 // exhausted before CCBC pauses sending input buffers.
-size_t getMinNumOutputBuffers(VideoCodec codec) {
+size_t getMinNumOutputBuffers(uint32_t outputDelay) {
     // The constant values copied from CCodecBufferChannel.cpp.
     // (b/184020290): Check the value still sync when seeing error message from CCodec:
     // "previous call to queue exceeded timeout".
@@ -35,8 +36,7 @@ size_t getMinNumOutputBuffers(VideoCodec codec) {
     // - MediaCodec output slots: output delay + kSmoothnessFactor
     // - Surface: kRenderingDepth
     // - Component: kExtraNumOutputBuffersForDecoder
-    return DecodeInterface::getOutputDelay(codec) + kSmoothnessFactor + kRenderingDepth +
-           kExtraNumOutputBuffersForDecoder;
+    return outputDelay + kSmoothnessFactor + kRenderingDepth + kExtraNumOutputBuffersForDecoder;
 }
 }  // namespace
 
@@ -94,12 +94,22 @@ void V4L2DecodeComponent::startTask(c2_status_t* status, ::base::WaitableEvent* 
         ALOGE("Failed to get video codec.");
         return;
     }
+    auto lock = mIntfImpl->lock();
     const size_t inputBufferSize = mIntfImpl->getInputBufferSize();
-    const size_t minNumOutputBuffers = getMinNumOutputBuffers(*codec);
+    const auto size = mIntfImpl->getSize();
+    const auto profile = mIntfImpl->getProfile();
+    const size_t minNumOutputBuffers = getMinNumOutputBuffers(mIntfImpl->getConfiguredOutputDelay());
+    lock.unlock();
+    if (decoder::isNabu() && decoder::isLarge(size) &&
+        !decoder::supportsLargePictures(codec, profile)) {
+        ALOGE("Unsupported decoder profile for %s", toString(size).c_str());
+        *status = C2_BAD_VALUE;
+        return;
+    }
 
     // ::base::Unretained(this) is safe here because |mDecoder| is always destroyed before
     // |mDecoderThread| is stopped, so |*this| is always valid during |mDecoder|'s lifetime.
-    mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, mIntfImpl->getSize(),
+    mDecoder = V4L2Decoder::Create(mDebugStreamId, *codec, inputBufferSize, size,
                                    minNumOutputBuffers,
                                    ::base::BindRepeating(&V4L2DecodeComponent::getVideoFramePool,
                                                          ::base::Unretained(this)),

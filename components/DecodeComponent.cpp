@@ -30,6 +30,7 @@
 #include <utils/Trace.h>
 
 #include <v4l2_codec2/common/Common.h>
+#include <v4l2_codec2/common/DecodeLimits.h>
 #include <v4l2_codec2/common/H264NalParser.h>
 #include <v4l2_codec2/common/HEVCNalParser.h>
 #include <v4l2_codec2/common/VideoTypes.h>
@@ -196,11 +197,9 @@ std::unique_ptr<VideoFramePool> DecodeComponent::getVideoFramePool(const ui::Siz
         return nullptr;
     }
 
-    // (b/157113946): Prevent malicious dynamic resolution change exhausts system memory.
-    constexpr int kMaximumSupportedArea = 4096 * 4096;
-    if (getArea(size).value_or(INT_MAX) > kMaximumSupportedArea) {
-        ALOGE("The output size (%dx%d) is larger than supported size (4096x4096)", size.width,
-              size.height);
+    if (!decoder::outputFits(size, mIntfImpl->getVideoCodec(),
+                             !mIsSecure && pixelFormat == HalPixelFormat::YCBCR_420_888)) {
+        ALOGE("Unsupported output buffer size %dx%d", size.width, size.height);
         reportError(C2_BAD_VALUE);
         return nullptr;
     }

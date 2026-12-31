@@ -39,6 +39,7 @@ struct dma_heap_allocation_data {
 #include <utils/Trace.h>
 
 #include <v4l2_codec2/common/Common.h>
+#include <v4l2_codec2/common/DecodeLimits.h>
 #include <v4l2_codec2/common/Fourcc.h>
 #include <v4l2_codec2/common/H264NalParser.h>
 #include <v4l2_codec2/common/HEVCNalParser.h>
@@ -257,6 +258,11 @@ bool V4L2Decoder::start(const VideoCodec& codec, const size_t inputBufferSize,
     mCodec = codec;
     mIsSecure = isSecure;
     mRequestedInputSize = inputBufferSize;
+    if (decoder::isNabu() && !mInitialSize.isEmpty() &&
+        !decoder::outputFits(mInitialSize, mCodec, !mIsSecure)) {
+        ALOGE("Unsupported initial size %s", toString(mInitialSize).c_str());
+        return false;
+    }
     return openDevice();
 }
 
@@ -272,6 +278,11 @@ bool V4L2Decoder::openDevice() {
     const uint32_t inputPixelFormat = V4L2Device::videoCodecToPixFmt(mCodec);
     if (!mDevice->open(V4L2Device::Type::kDecoder, inputPixelFormat)) {
         ALOGE("Failed to open device for %s", VideoCodecToString(mCodec));
+        return false;
+    }
+    if (decoder::isNabu() && decoder::isLarge(mInitialSize) &&
+        !mDevice->supportsNabu8K(inputPixelFormat)) {
+        ALOGE("Decoder does not support the configured size %s", toString(mInitialSize).c_str());
         return false;
     }
 
@@ -439,6 +450,7 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     if (!format || !numOutputBuffers) {
         return false;
     }
+    const size_t firmwareMinimum = *numOutputBuffers - kNumExtraOutputBuffers;
     *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
 
     // SOURCE_CHANGE describes the new picture before CAPTURE S_FMT can reset
@@ -449,6 +461,14 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     if (mOutputQueue->allocatedBuffersCount() && !mOutputQueue->deallocateBuffers()) return false;
 
     const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
+    const bool allowLarge = decoder::isLarge(mInitialSize) && !mIsSecure &&
+                            original.pixelformat == V4L2_PIX_FMT_NV12 &&
+                            original.field != V4L2_FIELD_INTERLACED;
+    if (!decoder::outputFits(codedSize, mCodec, allowLarge)) {
+        ALOGE("Unsupported SOURCE_CHANGE %s, format %s", toString(codedSize).c_str(),
+              fourccToString(original.pixelformat).c_str());
+        return false;
+    }
     if (!setupOutputFormat(codedSize, format->fmt.pix_mp.pixelformat)) {
         return false;
     }
@@ -473,6 +493,25 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
         bufferHeight = (pix.plane_fmt[0].sizeimage + rowBytes - 1) / rowBytes;
     }
     mCodedSize.set(strideBytes / bytesPerPixel, bufferHeight);
+
+    // Check the actual capture layout before REQBUFS/STREAMON configures
+    // firmware and allocates the DPB. Don't expand a small session to 8K.
+    if (!decoder::outputFits(mCodedSize, mCodec,
+                             allowLarge && pix.pixelformat == V4L2_PIX_FMT_NV12)) {
+        ALOGE("Unsupported CAPTURE layout %s stride %u", toString(mCodedSize).c_str(), strideBytes);
+        return false;
+    }
+    const bool large = decoder::isNabu() && decoder::isLarge(mCodedSize);
+    if (large) {
+        if (strideBytes < pix.width || strideBytes > ((unsigned(mInitialSize.width) + 127) & ~127u) ||
+            pix.height > ((unsigned(mInitialSize.height) + 31) & ~31u) ||
+            !decoder::poolFits(strideBytes, bufferHeight, *numOutputBuffers, firmwareMinimum)) {
+            ALOGE("CAPTURE exceeds configured size or picture budget");
+            return false;
+        }
+        ALOGI("NV12 CAPTURE %ux%u, stride %u, sizeimage %u, minimum %zu", pix.width, pix.height,
+              strideBytes, pix.plane_fmt[0].sizeimage, firmwareMinimum);
+    }
 
     if (original.width != pix.width || original.height != pix.height ||
         original.pixelformat != pix.pixelformat) {
@@ -520,6 +559,16 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
         ALOGE("Failed to allocate output buffer.");
         return false;
     }
+    if (large && (adjustedNumOutputBuffers < *numOutputBuffers ||
+                  !decoder::poolFits(strideBytes, bufferHeight, adjustedNumOutputBuffers,
+                                     firmwareMinimum))) {
+        ALOGE("Invalid adjusted CAPTURE count %zu", adjustedNumOutputBuffers);
+        return false;
+    }
+    // Keep the slots required by CCodec. On large Iris pictures each eager
+    // fetch costs up to 47.5 MiB. Replenish on dequeue instead of filling
+    // every spare slot; keep the driver minimum and normal extra buffers.
+    mCaptureQueueDepth = large ? firmwareMinimum + kNumExtraOutputBuffers : 0;
 
     ALOGV("Allocated %zu output buffers.", adjustedNumOutputBuffers);
     if (!mOutputQueue->streamon()) {
@@ -1174,6 +1223,7 @@ void V4L2Decoder::tryFetchVideoFrame() {
         ALOGV("No free V4L2 output buffers, ignore.");
         return;
     }
+    if (mCaptureQueueDepth && mFrameAtDevice.size() >= mCaptureQueueDepth) return;
 
     if (mReuseFrameQueue.empty()) {
         if (!mVideoFramePool->getVideoFrame(

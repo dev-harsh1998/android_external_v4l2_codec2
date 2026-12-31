@@ -7,6 +7,8 @@
 
 #include <v4l2_codec2/components/DecodeInterface.h>
 
+#include <algorithm>
+
 #include <C2PlatformSupport.h>
 #include <SimpleC2Interface.h>
 #include <android/hardware/graphics/common/1.0/types.h>
@@ -14,6 +16,7 @@
 #include <media/stagefright/foundation/MediaDefs.h>
 
 #include <v4l2_codec2/common/Common.h>
+#include <v4l2_codec2/common/DecodeLimits.h>
 #include <v4l2_codec2/plugin_store/V4L2AllocatorId.h>
 
 namespace android {
@@ -31,6 +34,9 @@ constexpr size_t kInputBufferSizeFor1080p = 16 * 1024 * 1024;  // 16MB
 constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
 
 size_t calculateInputBufferSize(size_t area) {
+    // Iris uses 138240 * 384 / 4 bytes per compressed 8K input. Leave
+    // headroom and respect larger client requests in MaxInputBufferSizeCalculator.
+    if (area > 4096 * 4096 && decoder::isNabu()) return 16 * 1024 * 1024;
     if (area > k4KArea) {
         ALOGW("Input buffer size for video size (%zu) larger than 4K (%zu) might be too small.",
               area, k4KArea);
@@ -40,7 +46,47 @@ size_t calculateInputBufferSize(size_t area) {
     if (area > k1080pArea) return kInputBufferSizeFor4K;
     return kInputBufferSizeFor1080p;
 }
+
 }  // namespace
+
+C2R DecodeInterface::OutputDelayCalculator(bool /* mayBlock */, C2P<C2PortDelayTuning::output>& delay,
+                                           const C2P<C2StreamPictureSizeInfo::output>& size) {
+    delay.set().value = decoder::reorderDelay(size.v.width, size.v.height);
+    return C2R::Ok();
+}
+
+// Codec2InfoBuilder asks for CURRENT levels after selecting each profile.
+// The XML size range is shared, but the 8K path requires 8-bit NV12.
+c2_status_t DecodeInterface::querySupportedValues(std::vector<C2FieldSupportedValuesQuery>& fields,
+                                                  c2_blocking_t mayBlock) const {
+    auto status = C2InterfaceHelper::querySupportedValues(fields, mayBlock);
+    if (status != C2_OK || !decoder::isNabu()) return status;
+    auto guard = lock();
+    if (decoder::supportsLargePictures(mVideoCodec, mProfileLevel->profile)) return status;
+    uint32_t limit;
+    if (mVideoCodec == VideoCodec::HEVC) {
+        limit = C2Config::LEVEL_HEVC_MAIN_5_2;
+    } else if (mVideoCodec == VideoCodec::H264) {
+        limit = C2Config::LEVEL_AVC_5_2;
+    } else if (mVideoCodec == VideoCodec::VP9) {
+        limit = C2Config::LEVEL_VP9_5;
+    } else {
+        return status;
+    }
+    const C2ParamField level(mProfileLevel.get(), &mProfileLevel->level);
+    for (auto& field : fields) {
+        if (field.status == C2_OK && field.type() == C2FieldSupportedValuesQuery::CURRENT &&
+            field.field() == level && field.values.type == C2FieldSupportedValues::VALUES) {
+            auto& values = field.values.values;
+            values.erase(std::remove_if(values.begin(), values.end(),
+                                        [limit](const C2Value::Primitive& value) {
+                                            return value.ref<uint32_t>() > limit;
+                                        }),
+                         values.end());
+        }
+    }
+    return status;
+}
 
 // static
 C2R DecodeInterface::ProfileLevelSetter(bool /* mayBlock */,
@@ -326,10 +372,6 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          .withConstValue(
                                  new C2StreamBufferTypeSetting::output(0u, C2BufferData::GRAPHIC))
                          .build());
-    addParameter(
-            DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
-                    .withConstValue(new C2PortDelayTuning::output(getOutputDelay(*mVideoCodec)))
-                    .build());
 
     // This value is set according to the relation between kNumInputBuffers = 16 and the current
     // codec2 framework implementation. Specifically, this generally limits the framework to using
@@ -364,6 +406,22 @@ DecodeInterface::DecodeInterface(const std::string& name,
                          })
                          .withSetter(SizeSetter)
                          .build());
+
+    // CCodec sizes the surface queue from output.delay. Reporting the
+    // small-picture reorder depth at 8K keeps eight extra 47.5 MiB slots.
+    const uint32_t defaultDelay = getOutputDelay(*mVideoCodec);
+    if (decoder::isNabu() &&
+        (mVideoCodec == VideoCodec::H264 || mVideoCodec == VideoCodec::HEVC)) {
+        addParameter(DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
+                             .withDefault(new C2PortDelayTuning::output(defaultDelay))
+                             .withFields({C2F(mOutputDelay, value).oneOf({8u, 16u})})
+                             .calculatedAs(OutputDelayCalculator, mSize)
+                             .build());
+    } else {
+        addParameter(DefineParam(mOutputDelay, C2_PARAMKEY_OUTPUT_DELAY)
+                             .withConstValue(new C2PortDelayTuning::output(defaultDelay))
+                             .build());
+    }
 
     addParameter(
             DefineParam(mMaxInputSize, C2_PARAMKEY_INPUT_MAX_BUFFER_SIZE)

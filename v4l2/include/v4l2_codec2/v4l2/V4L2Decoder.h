@@ -147,6 +147,8 @@ private:
     size_t mNextInputBufferId = 0;
 
     size_t mMinNumOutputBuffers = 0;
+    // Limit resident CAPTURE buffers independently of the V4L2 slot count (0: fill all slots).
+    size_t mCaptureQueueDepth = 0;
     GetPoolCB mGetPoolCb;
     OutputCB mOutputCb;
     DecodeCB mDrainCb;
